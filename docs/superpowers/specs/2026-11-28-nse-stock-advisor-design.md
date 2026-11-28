@@ -24,8 +24,8 @@ over a few months — has a track record that shows whether it deserves trust.
   deterministic rules; check every holding for sell/exit signals.
 - **Track B:** AI deep research on a small daily focus list (holdings, owner's
   focus list, up to 8 auto-picks).
-- Deliver a short report to the owner's phone (Telegram), with a full report
-  readable on GitHub.
+- Deliver the report by email (HTML, via AWS SES): a scannable summary at
+  the top, full detail below.
 - Log every suggestion and measure its outcome (scorecard).
 
 **Non-goals (v1)**
@@ -58,14 +58,32 @@ deep where money is at stake or where A found something.
 
 ## 4. How it runs
 
-**Where:** GitHub Actions in the (private) `ryandam9/mint` repo, on a cron
-schedule Monday–Friday at **19:00 IST (13:30 UTC)**. Must also be runnable
-locally with one command for debugging.
+**Where:** AWS, as a scheduled **ECS Fargate task**, following the same
+pattern the owner already runs in their separate `stocks-public` project —
+which is reference only. **Mint is fully self-contained:** its own repo, image,
+ECR repository, ECS cluster, VPC, S3 bucket, SES identity, alarms and
+Terraform. Nothing is shared with `stocks-public`; code and Terraform patterns
+may be copied from it, never referenced.
 
-**Holidays / late data:** if NSE's end-of-day file is not yet published, retry
-(e.g. every 20 minutes until 21:30 IST). If the day is an NSE holiday (per NSE's
-published holiday list), exit quietly without a report. If data is still
-missing after retries, send a short failure message.
+- **Schedule:** EventBridge Scheduler, `cron(0 19 ? * MON-FRI *)` in timezone
+  `Asia/Kolkata` (Scheduler accepts IANA zones).
+- **Network:** dedicated VPC, public subnets, task gets a public IP,
+  egress-only security group (HTTPS out, no ingress). **No NAT Gateway**
+  (~$40+/month — explicitly ruled out on cost). S3 via a free gateway endpoint.
+- **Sizing:** small (0.5 vCPU; memory from measured peak with headroom). The
+  run is network-bound, not compute-bound.
+- **Region:** builder's call, tested early — `ap-south-1` (Mumbai) is the
+  default proposal as it is closest to NSE, but whichever region NSE's archive
+  answers reliably from wins (see §6 risk).
+- **Cost ceiling:** AWS spend should stay in the low single-digit USD per
+  month. Avoid anything always-on or per-hour (NAT, EFS, load balancers,
+  Secrets Manager — use SSM Parameter Store SecureString, which is free).
+- Must also run locally (`docker run` or plain Python) for debugging.
+
+**Holidays / late data:** if NSE's end-of-day file is not yet published, the
+task polls inside the same run (e.g. every 15 minutes until 21:30 IST). If the
+day is an NSE holiday (per NSE's published holiday list), exit quietly without
+a report. If data is still missing after polling, send a short failure email.
 
 **Daily flow**
 
@@ -78,14 +96,18 @@ missing after retries, send a short failure message.
 4. Focus list      holdings + owner focus file + top 5 buy setups
                    + up to 3 unusual-activity stocks (deduped)
 5. Track B         AI deep research note per focus stock
-6. Report          Telegram summary + full Markdown report
+6. Report          HTML email via SES; archived copy to S3
 7. Scorecard       log today's suggestions; evaluate older ones
 ```
 
-## 5. Owner inputs (files on `main`)
+## 5. Owner inputs
 
-The owner edits these by hand (GitHub website/app). The bot never writes to
-`main`, so it can never conflict with the owner's edits.
+The owner edits these by hand. **Proposed home:** the private `Mint` GitHub
+repo, edited from the GitHub website/app (easy from a phone). The task reads
+them at run time through the GitHub API using a fine-grained **read-only**
+token stored in SSM Parameter Store — so editing holdings never needs an image
+rebuild, and the task can never write to the repo. If the fetch fails, the run
+uses the last copy it saved to S3 and says so in the report.
 
 **`holdings.csv`** — one row per purchase lot:
 
@@ -123,14 +145,18 @@ never crash the run.
 | Corporate announcements, board meetings, results dates | NSE corporate announcements & event calendar | BSE announcements (map via ISIN) | No — warn if unavailable |
 | News | Claude's web search (Track B); Google News RSS per company | — | No |
 
-**Known risk:** NSE's website blocks automated and cloud traffic. The archive
-files are usually reachable with browser-like headers and a session cookie, but
-the JSON APIs (announcements) often refuse cloud IPs such as GitHub Actions.
+**Known risk:** NSE's website blocks automated and cloud traffic (the owner
+has already seen NSE reject scripted downloads from home). The archive files
+are sometimes reachable with browser-like headers and a session cookie, but the
+JSON APIs (announcements) often refuse cloud IPs such as AWS. Also measured in
+the owner's other project: yfinance answers AWS egress ~17× slower than a home
+connection (a full NSE fetch ≈ 30 min on Fargate) — acceptable as a fallback,
+but another reason to prefer the single bhavcopy file.
 Rule: **every source except the bhavcopy is optional**; the report lists any
 source that failed. The builder should verify reachability from Actions early.
 
-**If the bhavcopy itself is blocked from Actions:** first build step is a
-reachability check from Actions. If it fails on a given day, the run falls back
+**If the bhavcopy itself is blocked from AWS:** first build step is a
+reachability check from a Fargate task. If it fails on a given day, the run falls back
 to yfinance prices and runs Track A **without the delivery-based rules**
 (Accumulation, Unusual activity, Distribution), stating this clearly in the
 report. If it is blocked consistently, the builder stops and comes back to the
@@ -207,10 +233,10 @@ not in step 3; step 3 produces the Track A signals.
   (e.g. bad results, downgrade, regulatory action, promoter selling) counts as
   **one strong signal**. On its own it cannot trigger EXIT; together with one
   Track A strong signal it does.
-- The Telegram line shows the single final verdict; if the AI disagrees it is
+- The summary line shows the single final verdict; if the AI disagrees it is
   appended, e.g. `HOLD · AI: REDUCE (med)`.
 - Buy ideas: if Track B says `AVOID` on a top-5 setup, it moves off the
-  Telegram buy list (the next-ranked setup that Track B did not reject takes
+  summary buy list (the next-ranked setup that Track B did not reject takes
   its place, if researched) and stays in the full report with the AI's reason.
 - The scorecard logs the final verdict and, separately, the Track A-only and
   Track B-only verdicts, so each track's accuracy can be measured.
@@ -240,17 +266,35 @@ unusual activity.
 
 **Guardrails:** cite sources for claims; never state a price, date or figure
 not present in tool results; max tool calls and tokens per stock; a daily
-total spend cap (configurable, ₹/USD) — when hit, remaining lower-priority
+total spend cap (default **$1/day, ~$25/month**, configurable; the owner
+also sets a monthly limit in the Anthropic Console as a backstop) — when hit, remaining lower-priority
 stocks get Track A output only, noted in the report. Model is configurable;
 the builder picks defaults balancing cost and quality (e.g. a cheaper model for
 auto-picks, stronger model for holdings).
 
 ## 9. The report
 
-**Telegram message** (must fit one phone screen-ish; hard limit ~40 lines):
+**One HTML email per trading day**, sent by the task itself via SES (with a
+plain-text alternative).
+
+- **Subject carries the headline**, so the inbox list alone is useful:
+  `Mint · Fri 28 Nov · 1 EXIT · 1 WATCH · 3 buy ideas`
+- **Top of the email = the summary** (must be readable on a phone without
+  scrolling far; ~40 lines), like the sketch below.
+- **Below it = the full report:** market overview, every holding with all
+  signals and its full Track B note, top 20 setups, unusual activity, upcoming
+  events, track record, data warnings. Colour-coded verdicts, tables, source
+  links.
+- An archived copy of each report is written to S3
+  (`reports/YYYY-MM-DD.html`); the inbox is the everyday archive.
+
+**Sending identity:** a Mint-owned SES domain identity (e.g. a subdomain of
+the owner's domain) with Easy DKIM, managed by Mint's Terraform, so mail is
+DMARC-aligned and does not land in spam. Recipient verified while the account
+is in the SES sandbox (sending only to the owner, the sandbox is sufficient).
 
 ```
-📊 Mint — Fri 28 Nov
+Mint — Fri 28 Nov
 Nifty 24,310 (+0.6%) · Adv/Dec 1,240/780 · Strong: Power, PSU Bank · Weak: IT
 
 YOUR HOLDINGS
@@ -264,20 +308,20 @@ BUY IDEAS (next session)
 ...
 ⚠️ Events next 7 days: TATAPOWER results Wed
 ℹ️ Data: NSE announcements unavailable today (used BSE)
-Full report → <link>
+(full report continues below)
 ```
 
-**Full report:** Markdown file `reports/YYYY-MM-DD.md` on the `data` branch:
-market overview, every holding with all signals and the full Track B note,
-top 20 setups, unusual activity, upcoming events, track record, data warnings.
-
-**Failure message:** if the run fails, a short Telegram message with the stage
-that failed and a link to the Actions log.
+**Failure alerts** (rare, so kept on a separate path from the daily report):
+- Task exits non-zero → EventBridge rule on ECS task state change → SNS email
+  naming the failed stage and the CloudWatch log stream.
+- Missed run (no report object in S3 by 22:30 IST on a trading day) →
+  heartbeat CloudWatch alarm → SNS.
+- Keep the alarm count small (each costs ~$0.10/month).
 
 ## 10. Scorecard
 
 Every suggestion (buy ideas, EXIT/WATCH/PARTIAL verdicts, Track B verdicts) is
-appended to `scorecard/suggestions.csv` with date, symbol, type, close price,
+appended to the scorecard in S3 (`scorecard/suggestions.csv`) with date, symbol, type, close price,
 stop, target, source track. Each day the bot evaluates suggestions 5, 10 and 20
 trading days old: return, return vs Nifty, whether target or stop was hit first.
 The daily report carries a one-line rolling summary; the full report has the
@@ -286,21 +330,27 @@ history so thresholds can be tuned before trusting them.
 
 ## 11. Storage & secrets
 
-- **`main` branch:** code, `holdings.csv`, `watchlist.csv`, `config.yaml`.
-  Owner-edited; bot read-only.
-- **`data` branch (bot-written):** price history (Parquet, rolling ~400
-  trading days), reference data (sector map, surveillance lists), research
-  notes (for `previous_note`), reports, scorecard. Builder may squash its
-  history periodically to keep the repo small.
-- **GitHub Secrets:** `ANTHROPIC_API_KEY`, `TELEGRAM_BOT_TOKEN`,
-  `TELEGRAM_CHAT_ID`.
-- Repo must be **private** (holdings and reports are personal).
+- **GitHub `Mint` repo (private):** code, Terraform, `holdings.csv`,
+  `watchlist.csv`, `config.yaml`. Owner-edited; the task only reads the three
+  input files via API.
+- **Mint's own S3 bucket (versioned, with noncurrent-version expiry):** price
+  history (Parquet, rolling ~400 trading days), reference data (sector map,
+  surveillance lists), research notes (for `previous_note`), last-good copy of
+  owner inputs, reports, scorecard. Unlike the stateless `stocks-public`
+  design, Mint is **stateful**: history, notes and scorecard accumulate, so
+  versioning is what protects against a bad run overwriting good state.
+- **SSM Parameter Store (SecureString):** `ANTHROPIC_API_KEY`, GitHub
+  read-only token. Injected into the task as secrets.
+- Repo must stay **private** (holdings and reports are personal).
+- Image built and pushed to Mint's ECR; deploy flow (manual script vs CI) is
+  the builder's call.
 
 ## 12. Constraints
 
-- Python 3.12; run must finish well inside GitHub Actions limits (target < 20
-  min).
-- Free data only, except the Claude API.
+- Python 3.12; Terraform for all AWS resources. Run should finish within
+  ~45 min (Fargate bills wall-clock; yfinance fallback is slow from AWS).
+- Free data only. Paid services: Claude API (~$25/month cap) and AWS (low
+  single-digit USD/month). No NAT Gateway or other always-on resources.
 - Deterministic Track A: same inputs → same output; covered by tests using
   fixture bhavcopy files.
 - Personal use only (see anti-goals).
@@ -313,19 +363,30 @@ history so thresholds can be tuned before trusting them.
 - Approach A for everything + approach B deep research for a focus list.
 - Focus list = holdings + owner's list + auto-picks (top 5 setups + up to 3
   unusual-activity stocks).
+- AI via the **Claude API**, paid with prepaid credits (not a chat
+  subscription).
+- Runs on **AWS ECS Fargate**, no NAT Gateway, minimal spend; report by
+  **email via SES** (no Telegram).
+- **Everything lives in Mint.** `stocks-public` is reference only — copy
+  patterns, share nothing.
 
 ## 14. Builder's calls (proposed by Claude, owner may override)
-- GitHub Actions at 19:00 IST; Telegram delivery; full report on GitHub.
+- 19:00 IST schedule; `ap-south-1` as default region pending reachability test.
+- Owner inputs stay in the GitHub repo, read via a read-only token.
+- SSM Parameter Store instead of Secrets Manager (free).
+- Claude spend cap $1/day (~$25/month).
+- Email layout: headline in subject, summary on top, full report below.
 - All filter/score/signal thresholds and weights in §7 (starting defaults).
 - Holding verdict scheme and anti-flip-flop rule (warnings only; never delays EXIT).
 - Track A/B combination rules (§7.5): AI negative verdict = one strong signal.
 - Fallback when bhavcopy is blocked: yfinance without delivery rules; escalate
   to owner if persistent.
-- `main`/`data` branch split.
+- S3 as Mint's state store (history, notes, scorecard, reports).
 - Scorecard and backtest.
 
 ## 15. Left to the builder
 Code structure, indicator library vs own implementation, exact score weights
-(tuned by backtest), Telegram formatting details, model choice per tier,
-retry/backoff details, test layout, build order (suggest: data + Track A +
-holdings + Telegram first, then scorecard/backtest, then Track B).
+(tuned by backtest), email HTML styling, model choice per tier, retry/backoff
+details, test layout, Terraform module layout, deploy mechanics, build order
+(suggest: AWS skeleton + NSE reachability test first, then data + Track A +
+holdings + email, then scorecard/backtest, then Track B).
