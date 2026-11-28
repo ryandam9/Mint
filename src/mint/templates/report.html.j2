@@ -11,13 +11,13 @@
 <h1 style="font-size:20px;margin:0 0 4px 0;">Mint · {{ day }}</h1>
 <p style="margin:0 0 10px 0;font-size:14px;color:#374151;">{{ market_line }}</p>
 
-{% for w in r.warnings %}
+{% for w in issue_lines + r.warnings %}
 <p style="margin:0 0 8px 0;padding:8px;background:#fff4e5;border-left:4px solid #e65100;font-size:14px;">&#9888; {{ w }}</p>
 {% endfor %}
 
 <h2 style="font-size:16px;margin:14px 0 6px 0;border-bottom:2px solid #111827;">YOUR HOLDINGS</h2>
 {% for h in holdings %}
-<p style="margin:0 0 8px 0;">{{ badge(h.verdict) }} <b>{{ h.symbol }}</b> {{ pct(h.pnl_pct) }}{% if was[h.symbol] %} <span style="font-size:13px;color:#6b7280;">({{ was[h.symbol] }})</span>{% endif %}
+<p style="margin:0 0 8px 0;">{{ badge(h.verdict) }} <b>{{ h.symbol }}</b> {{ pct(h.pnl_pct) }}{% if was[h.symbol] %} <span style="font-size:13px;color:#6b7280;">({{ was[h.symbol] }})</span>{% endif %}{% if summary_stop[h.symbol] %} <span style="font-size:14px;">· Stop {{ inr(h.stop) }}</span>{% endif %}
 {% if first_reason[h.symbol] %}<br><span style="font-size:14px;color:#374151;">{{ first_reason[h.symbol] }}</span>{% endif %}</p>
 {% else %}
 <p style="margin:0;color:#6b7280;">No holdings.</p>
@@ -26,7 +26,7 @@
 <h2 style="font-size:16px;margin:14px 0 6px 0;border-bottom:2px solid #111827;">BUY IDEAS</h2>
 {% for i in summary_ideas %}
 <p style="margin:0 0 8px 0;"><b>{{ i.symbol }}</b> <span style="font-size:13px;color:#6b7280;">{{ i.industry }}</span><br>
-<span style="font-size:14px;">Entry {{ inr(i.entry_low) }}–{{ inr(i.entry_high) }}<br>SL {{ inr(i.stop) }} · Target {{ inr(i.target) }}</span></p>
+<span style="font-size:14px;">Entry {{ inr(i.entry_low) }}–{{ inr(i.entry_high) }}<br>SL {{ inr(i.stop) }} · Target {{ inr(i.target) }}</span>{% if i.reasons %}<br><span style="font-size:14px;color:#374151;">{{ i.reasons[0] }}</span>{% endif %}</p>
 {% else %}
 <p style="margin:0;color:#6b7280;">No buy ideas today.</p>
 {% endfor %}
@@ -74,7 +74,7 @@ SL {{ inr(i.stop) }} · Target {{ inr(i.target) }}<br>
 {% endfor %}
 {% endif %}
 
-<p style="margin:20px 0 0 0;padding-top:8px;border-top:1px solid #d1d5db;font-size:12px;color:#6b7280;">{{ footer }}</p>
+<p style="margin:20px 0 0 0;padding-top:8px;border-top:1px solid #d1d5db;font-size:12px;color:#6b7280;">{% if history_line %}{{ history_line }}<br>{% endif %}{{ footer }}</p>
 </div>
 </body>
 </html>

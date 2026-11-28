@@ -48,6 +48,58 @@ IDs, domains and addresses live only in the gitignored `terraform.tfvars`.
    run is 19:00 IST every day (the app skips non-sessions); the delivery check
    is 22:30 IST.
 
+## Entering holdings (`holdings.csv`)
+
+Enter buy price and quantity exactly as on your contract note (before any later
+split/bonus) — Mint adjusts automatically for actions inside its price history.
+For a split/bonus that happened before the history start date shown in the
+report ("Price history from …" at the bottom of the full report), enter
+post-action values. Lines starting with `#` are comments and are ignored. Rows
+Mint cannot use (e.g. a mistyped symbol) are listed at the top of the report
+and counted in the subject ("N input issues"); that lot is *not* checked until
+the row is fixed.
+
+## Recovery
+
+- **Exit code 2 — bhavcopy not published by `poll_until_ist`** (alert: ECS task
+  stopped, exit code 2). NSE was late. Nothing was written; rerun once it is up:
+  `run-task` with command `["run","--date","YYYY-MM-DD","--write"]` (`--write` is
+  required for a date other than today IST, otherwise the run is a read-only
+  diagnostic).
+- **"another run holds the lock" / a killed run** (the task was stopped or hit the
+  hard deadline, so `runs/<date>/lock.json` stayed behind). Check no run is in
+  progress (`aws ecs list-tasks --cluster mint`), then rerun with
+  `["run","--date","YYYY-MM-DD","--write","--force-unlock"]`. A log line
+  `could not release the lock` (ERROR) also means the next rerun of that date
+  needs `--force-unlock`.
+- **What each alert email means**
+  - *ECS task stopped with a non-zero exit code*: 1 = the run failed (see
+    `/ecs/mint`; `current.json` was left unchanged, no report published),
+    2 = bhavcopy late (above). Fix, then rerun with `--write`.
+  - *TaskFailedToStart*: the image or network did not come up (bad `image_tag`,
+    ECR pull, subnet); nothing ran. Fix and rerun.
+  - *Scheduler DLQ not empty*: EventBridge Scheduler could not launch the task
+    (IAM/role or quota); nothing ran. Inspect the DLQ message, fix, rerun.
+  - *No accepted report email on a session day* (check Lambda, 22:30 IST): the
+    run did not finish, or SES did not accept the email. Look at `/ecs/mint`;
+    if the run published but email failed, rerun with `--write` (it resends
+    unless SES already accepted, `--resend` forces).
+- **Restore a snapshot from S3 versions.** The run keeps the 10 newest snapshot
+  dates (plus the current and previous ones) and deletes older ones itself;
+  deletes and overwrites stay recoverable as noncurrent versions for 30 days.
+  A run failing with `snapshot missing: snapshots/<date>/<run>/` means the
+  snapshot `current.json` names is gone:
+  ```
+  aws s3api list-object-versions --bucket <data_bucket> --prefix snapshots/<date>/<run>/
+  # for each key, copy the newest non-delete-marker version back:
+  aws s3api copy-object --bucket <data_bucket> --key <key> \
+    --copy-source '<data_bucket>/<key>?versionId=<id>'
+  ```
+  To roll back to an older snapshot instead, restore it the same way and point
+  `current.json` at it (`{"date", "prefix", "previous_date", "previous_prefix"}`).
+  If nothing can be restored, rerun `mint backfill` (holding stop history is then
+  rebuilt from scratch).
+
 ## Alerts
 
 - ECS task stopped with a non-zero exit code, or `TaskFailedToStart` (two EventBridge rules to SNS).
@@ -62,7 +114,7 @@ IDs, domains and addresses live only in the gitignored `terraform.tfvars`.
 | Fargate 0.5 vCPU / 2 GB, ~10 min per day | ~$0.50 |
 | CloudWatch alarm (1) | $0.10 |
 | CloudWatch Logs (30-day retention, small) | ~$0.10 |
-| S3 (versioned, small objects, lifecycle-bounded) | < $0.10 |
+| S3 (versioned, small objects; snapshots pruned by the run, old versions expire in 30 days) | < $0.10 |
 | ECR (10 images) | ~$0.10 to $0.50 |
 | Scheduler, Lambda, SNS, SQS, SES | ~$0 (free tier or cents) |
 | VPC (no NAT, S3 gateway endpoint) | $0 |

@@ -483,8 +483,24 @@ def test_surveillance_falls_back_to_cache_then_banner(env, results):
     assert env.run(D1) == 0
     env.archive.surveillance_bytes = None
     assert env.run(D2) == 0
-    assert any("previous copy" in w for w in results[-1].warnings)
+    assert f"surveillance list unavailable today: using the surveillance list from {D1}" in (
+        results[-1].warnings
+    )
     assert SURVEILLANCE_BANNER not in results[-1].warnings
+
+
+def test_surveillance_cache_records_source_date_of_previous_session_file(env, results):
+    env.archive.surveillance_by_date = {D1: _reg("ALPHA")}
+    assert env.run(D2) == 0  # D2 not published: D1's file is used and cached
+    env.archive.surveillance_by_date = {}
+    assert env.run(D3) == 0
+    assert any(f"surveillance list from {D1}" in w for w in results[-1].warnings)
+
+
+def test_surveillance_cache_without_date_says_unknown(env, results):
+    env.store.write_bytes("ref/surveillance.csv", _reg("ALPHA"))
+    assert env.run(D1) == 0
+    assert any("surveillance list of unknown date" in w for w in results[-1].warnings)
 
 
 def test_bad_holdings_row_reported_not_fatal(env, results):
@@ -497,6 +513,26 @@ def test_bad_holdings_row_reported_not_fatal(env, results):
     assert [h.symbol for h in r.holdings] == ["ALPHA"]
     assert len(r.input_issues) == 2
     assert "NOPE" in env.store.read_bytes(f"reports/{D1}.html").decode()
+    subject, html, text = env.mail.sent[-1]
+    assert "2 input issues" in subject
+    assert "holdings.csv: 2 row(s) ignored — line 3: unknown symbol 'NOPE'" in text
+    assert text.index("row(s) ignored") < text.index("YOUR HOLDINGS")
+    first = load_history(env.store, f"snapshots/{BOOT}/backfill/")["date"].min().date()
+    assert r.history_start == first
+    assert "Price history from" in html
+
+
+def test_actions_since_carried_even_as_history_window_rolls(env, results):
+    assert env.run(D1) == 0
+    first = results[-1].history_start
+    ptr, _ = read_pointer(env.store)
+    st = HoldingState.from_json(env.store.read_bytes(ptr.prefix + "holding_state.json").decode())
+    assert st.actions_since == first
+    cfg = dataclasses.replace(CFG, run=dataclasses.replace(CFG.run, history_trading_days=30))
+    assert env.run(D2, cfg=cfg) == 0  # window trimmed to 30 sessions
+    p2, _ = read_pointer(env.store)
+    assert _dates(env.store, p2.prefix)[0] > first
+    assert results[-1].history_start == first
 
 
 def test_no_holdings_file(env, results):

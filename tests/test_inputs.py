@@ -209,3 +209,25 @@ def test_parse_empty_and_missing_columns():
     assert parse_holdings("", {"A"}, today=TODAY) == ([], [])
     lots, issues = parse_holdings("symbol,qty\nA,1\n", {"A"}, today=TODAY)
     assert lots == [] and len(issues) == 1 and issues[0].line == 1
+
+
+def test_parse_ignores_comment_lines_and_keeps_line_numbers():
+    text = (
+        '# Enter buy price and quantity exactly as on your contract note, "before" splits\n'
+        "  # indented comment, with, commas\n"
+        + HDR
+        + "# a comment between rows\n"
+        + "NOPE,2026-11-20,410,5,,\n"
+        + "TATAPOWER,2026-11-20,410,7,,#not a comment: notes may contain a hash\n"
+    )
+    lots, issues = parse_holdings(text, {"TATAPOWER"}, today=TODAY)
+    assert [(i.line, i.message) for i in issues] == [(5, "unknown symbol 'NOPE'")]
+    assert len(lots) == 1 and lots[0].notes == "#not a comment: notes may contain a hash"
+
+
+def test_repo_holdings_template_parses_clean():
+    from pathlib import Path
+
+    text = (Path(__file__).parent.parent / "holdings.csv").read_text()
+    assert text.startswith("#")
+    assert parse_holdings(text, set(), today=TODAY) == ([], [])

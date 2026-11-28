@@ -41,7 +41,11 @@ def parse_holdings(
     text: str, known_symbols: set[str], today: date | None = None
 ) -> tuple[list[Lot], list[InputIssue]]:
     today = today or datetime.now(IST).date()
-    text = text.lstrip("﻿")
+    text = text.lstrip("\ufeff")
+    # '#' comment lines are blanked (not removed) so reported line numbers stay true
+    text = "".join(
+        "\n" if ln.lstrip().startswith("#") else ln for ln in text.splitlines(keepends=True)
+    )
     reader = csv.reader(io.StringIO(text))
     lots: list[Lot] = []
     issues: list[InputIssue] = []

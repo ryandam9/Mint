@@ -13,7 +13,9 @@ from mint.models import DailyResult, HoldingVerdict
 
 FOOTER = "Advisory only — for personal use. You make every decision."
 VERDICT_ORDER = ["EXIT", "CHECK", "WATCH", "NO DATA", "BOOK PARTIAL", "HOLD"]
-SUBJECT_VERDICTS = ["EXIT", "CHECK", "WATCH"]
+SUBJECT_VERDICTS = ["EXIT", "CHECK", "WATCH", "NO DATA"]
+STOP_IN_SUMMARY = {"EXIT", "WATCH", "CHECK"}
+ISSUES_SHOWN = 3
 # verdict -> (background, text colour)
 VERDICT_COLOURS = {
     "EXIT": ("#b3261e", "#ffffff"),
@@ -71,12 +73,45 @@ def subject_line(r: DailyResult) -> str:
     for v in SUBJECT_VERDICTS:
         if counts[v]:
             parts.append(f"{counts[v]} {v}")
+    k = len(r.input_issues)
+    if k:
+        parts.append(f"{k} input issue{'s' if k != 1 else ''}")
     n = len(r.buy_ideas)
     if n:
         parts.append(f"{n} buy idea{'s' if n != 1 else ''}")
     if len(parts) == 2:
         parts.append("no actions")
     return " · ".join(parts)
+
+
+def input_issue_lines(r: DailyResult) -> list[str]:
+    """One top-of-report line per input file: how many rows were ignored, first few why."""
+    by_file: dict[str, list] = {}
+    for i in r.input_issues:
+        by_file.setdefault(i.file, []).append(i)
+    out = []
+    for file, issues in by_file.items():
+        shown = "; ".join(f"line {i.line}: {i.message}" for i in issues[:ISSUES_SHOWN])
+        more = "; …" if len(issues) > ISSUES_SHOWN else ""
+        out.append(f"{file}: {len(issues)} row(s) ignored — {shown}{more}")
+    return out
+
+
+def _summary_stop(h: HoldingVerdict) -> str:
+    """``stop ₹x`` for the action verdicts' summary line, else empty."""
+    if h.verdict in STOP_IN_SUMMARY and not _missing(h.stop):
+        return f"stop {inr(h.stop)}"
+    return ""
+
+
+def _history_line(r: DailyResult) -> str:
+    d = r.history_start
+    if d is None:
+        return ""
+    return (
+        f"Price history from {d.day} {d.strftime('%b %Y')} — for a split/bonus before this "
+        "date, enter post-action buy price and quantity in holdings.csv."
+    )
 
 
 def _first_reason(h: HoldingVerdict) -> str:
@@ -116,23 +151,25 @@ _env.globals.update(inr=inr, pct=pct, colours=VERDICT_COLOURS)
 def render_text(r: DailyResult, subject: str) -> str:
     holdings = sorted_holdings(r.holdings)
     out = [subject, "", _market_line(r)]
-    if r.warnings:
-        out += ["", *[f"! {w}" for w in r.warnings]]
+    top = [*input_issue_lines(r), *r.warnings]
+    if top:
+        out += ["", *[f"! {w}" for w in top]]
     out += ["", "YOUR HOLDINGS"]
     if not holdings:
         out.append("(none)")
     for h in holdings:
         was = f" ({_was(h)})" if _was(h) else ""
-        out.append(
-            f"{h.verdict} {h.symbol} {pct(h.pnl_pct)}{was} - {_first_reason(h)}".rstrip(" -")
-        )
+        stop = f" {_summary_stop(h)}" if _summary_stop(h) else ""
+        reason = f" - {_first_reason(h)}" if _first_reason(h) else ""
+        out.append(f"{h.verdict} {h.symbol} {pct(h.pnl_pct)}{was}{stop}{reason}")
     out += ["", "BUY IDEAS"]
     if not r.buy_ideas:
         out.append("(none)")
     for i in r.buy_ideas[:SUMMARY_IDEAS]:
+        why = f" - {i.reasons[0]}" if i.reasons else ""
         out.append(
             f"{i.symbol} entry {inr(i.entry_low)}-{inr(i.entry_high)} "
-            f"SL {inr(i.stop)} target {inr(i.target)}"
+            f"SL {inr(i.stop)} target {inr(i.target)}{why}"
         )
     out += ["", "=" * 30, "FULL REPORT", "", "HOLDINGS DETAIL"]
     for h in holdings:
@@ -157,7 +194,10 @@ def render_text(r: DailyResult, subject: str) -> str:
     if r.input_issues:
         out += ["", "INPUT ISSUES"]
         out += [f"{i.file}:{i.line} {i.message}" for i in r.input_issues]
-    out += ["", FOOTER]
+    out += [""]
+    if _history_line(r):
+        out.append(_history_line(r))
+    out.append(FOOTER)
     return "\n".join(out) + "\n"
 
 
@@ -172,6 +212,9 @@ def render(r: DailyResult) -> tuple[str, str, str]:
         holdings=holdings,
         was={h.symbol: _was(h) for h in holdings},
         first_reason={h.symbol: _first_reason(h) for h in holdings},
+        summary_stop={h.symbol: _summary_stop(h) for h in holdings},
+        issue_lines=input_issue_lines(r),
+        history_line=_history_line(r),
         summary_ideas=r.buy_ideas[:SUMMARY_IDEAS],
         setups=r.top_setups[:TOP_SETUPS],
         footer=FOOTER,

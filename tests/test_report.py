@@ -1,3 +1,4 @@
+import dataclasses
 from datetime import date
 
 import pytest
@@ -118,3 +119,61 @@ def test_nan_close_renders_na():
 )
 def test_inr_format(x, exp):
     assert inr(x) == exp
+
+
+# --- input issues at the top, subject, summary details ---------------------------------
+
+
+def _issues(n):
+    return [InputIssue("holdings.csv", i + 3, f"unknown symbol 'SYM{i}'") for i in range(n)]
+
+
+def test_input_issues_warned_at_top_first_three():
+    r = result([hv("A", "HOLD")], issues=_issues(4))
+    _, html, text = render(r)
+    line = (
+        "holdings.csv: 4 row(s) ignored — line 3: unknown symbol 'SYM0'; "
+        "line 4: unknown symbol 'SYM1'; line 5: unknown symbol 'SYM2'; …"
+    )
+    assert line in text
+    assert text.index(line) < text.index("YOUR HOLDINGS")
+    assert "holdings.csv: 4 row(s) ignored" in html
+    assert html.index("row(s) ignored") < html.index("YOUR HOLDINGS")
+    one = render(result(issues=_issues(1)))[2]
+    assert "holdings.csv: 1 row(s) ignored — line 3: unknown symbol 'SYM0'\n" in one
+
+
+def test_subject_counts_input_issues_never_no_actions():
+    assert subject_line(result([hv("C", "HOLD")], issues=_issues(2))) == (
+        "Mint · Fri 27 Nov · 2 input issues"
+    )
+    assert subject_line(result(issues=_issues(1))) == "Mint · Fri 27 Nov · 1 input issue"
+
+
+def test_subject_counts_no_data():
+    r = result([hv("A", "NO DATA"), hv("B", "EXIT")])
+    assert subject_line(r) == "Mint · Fri 27 Nov · 1 EXIT · 1 NO DATA"
+
+
+def test_summary_shows_stop_on_action_lines_and_reason_on_ideas():
+    r = result([hv("EX", "EXIT"), hv("WA", "WATCH"), hv("CH", "CHECK"), hv("HO", "HOLD")], [idea()])
+    _, html, text = render(r)
+    summary = text.split("FULL REPORT")[0]
+    for sym in ("EX", "WA", "CH"):
+        line = next(ln for ln in summary.splitlines() if f" {sym} " in ln)
+        assert "stop ₹1,100.00" in line, line
+    hold = next(ln for ln in summary.splitlines() if " HO " in ln)
+    assert "₹1,100.00" not in hold
+    idea_line = next(ln for ln in summary.splitlines() if ln.startswith("ABC "))
+    assert idea_line.endswith("- breakout")
+    html_summary = html.split("Full report")[0]
+    assert html_summary.count("Stop ₹1,100.00") == 3
+    assert "breakout" in html_summary
+
+
+def test_price_history_start_in_footer():
+    r = dataclasses.replace(result(), history_start=date(2025, 4, 1))
+    _, html, text = render(r)
+    assert "Price history from 1 Apr 2025" in html
+    assert "Price history from 1 Apr 2025" in text
+    assert html.index("Price history from") > html.index("Unusual activity")

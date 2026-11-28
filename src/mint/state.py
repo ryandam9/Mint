@@ -6,6 +6,8 @@ import json
 from dataclasses import dataclass, field
 from datetime import date
 
+STATE_VERSION = 1
+
 
 @dataclass(frozen=True)
 class StopState:
@@ -20,6 +22,9 @@ class HoldingState:
     as_of: date
     verdicts: dict[str, str] = field(default_factory=dict)
     stops: dict[str, StopState] = field(default_factory=dict)
+    # First session of the earliest price history Mint has held: corporate actions from
+    # here on are in the (permanent) adjustment record and applied to lots automatically.
+    actions_since: date | None = None
 
     def to_json(self) -> str:
         stops = {
@@ -34,6 +39,8 @@ class HoldingState:
             for sym, st in sorted(self.stops.items())
         }
         payload = {
+            "version": STATE_VERSION,
+            "actions_since": None if self.actions_since is None else self.actions_since.isoformat(),
             "as_of": self.as_of.isoformat(),
             "verdicts": dict(sorted(self.verdicts.items())),
             "stops": stops,
@@ -43,6 +50,12 @@ class HoldingState:
     @classmethod
     def from_json(cls, text: str) -> HoldingState:
         raw = json.loads(text)
+        version = raw.get("version", 1)  # files written before versioning are v1
+        if version != STATE_VERSION:
+            raise ValueError(
+                f"holding_state.json version {version} is not supported "
+                f"(this Mint reads version {STATE_VERSION}); upgrade Mint"
+            )
         stops = {
             sym: StopState(
                 computed_stop=float(s["computed_stop"]),
@@ -54,4 +67,10 @@ class HoldingState:
             )
             for sym, s in raw["stops"].items()
         }
-        return cls(date.fromisoformat(raw["as_of"]), dict(raw["verdicts"]), stops)
+        since = raw.get("actions_since")
+        return cls(
+            date.fromisoformat(raw["as_of"]),
+            dict(raw["verdicts"]),
+            stops,
+            None if since is None else date.fromisoformat(since),
+        )

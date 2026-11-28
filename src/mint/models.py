@@ -103,3 +103,4 @@ class DailyResult:
     unusual: list[UnusualActivity]
     warnings: list[str]
     input_issues: list[InputIssue]
+    history_start: date | None = None  # first session in the price history

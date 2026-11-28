@@ -4,6 +4,7 @@ holdings → report → snapshot → email → pointer (spec §4, §6.2, §9.1).
 from __future__ import annotations
 
 import dataclasses
+import json
 import logging
 import os
 from collections.abc import Callable
@@ -83,6 +84,7 @@ log = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
 INDUSTRIES_CACHE = "ref/industries.csv"
 SURVEILLANCE_CACHE = "ref/surveillance.csv"
+SURVEILLANCE_CACHE_DATE = "ref/surveillance.json"  # {"source_date": "YYYY-MM-DD"}
 CONFIG_FILE = "config.yaml"
 DIAGNOSTIC_PREFIX = "[DIAGNOSTIC] "
 MAX_ISSUE_SYMBOLS = 5
@@ -425,9 +427,24 @@ def _run(
             adjustments=adjustments,
         )
 
+    # corporate actions are recorded permanently from the first history Mint ever held
+    actions_since = previous.actions_since if previous else None
+    if actions_since is None:
+        start = snap.history if not snap.history.empty else history
+        actions_since = start["date"].min().date()
+    new_state = dataclasses.replace(new_state, actions_since=actions_since)
+
     # 7. report
     result = DailyResult(
-        as_of, overview, verdicts, buy_ideas, top_setups, unusual, warnings, input_issues
+        as_of,
+        overview,
+        verdicts,
+        buy_ideas,
+        top_setups,
+        unusual,
+        warnings,
+        input_issues,
+        history_start=actions_since,
     )
     subject, html, text_body = render(result)
     if opts.out is not None:
@@ -598,11 +615,17 @@ def _surveillance(
     as_of: date,
     cal: Calendar,
 ) -> set[str] | None:
-    """ASM/GSM/ESM symbols, or None (→ banner) when no list could be checked."""
+    """ASM/GSM/ESM symbols, or None (→ banner) when no list could be checked.
+
+    The cache keeps the list's source session date (``SURVEILLANCE_CACHE_DATE``) so a
+    stale cached copy is reported with its age.
+    """
     try:
+        source = as_of
         raw = archive.surveillance(as_of)
         if raw is None:  # not published yet: the previous session's list is close enough
-            raw = archive.surveillance(cal.previous_session(as_of))
+            source = cal.previous_session(as_of)
+            raw = archive.surveillance(source)
         if raw is None:
             raise NseUnavailable("not in archive")
         symbols = parse_surveillance(raw)
@@ -612,15 +635,32 @@ def _surveillance(
         if cached is not None:
             try:
                 symbols = parse_surveillance(cached)
-                warnings.append("surveillance list unavailable today: using the previous copy")
-                return symbols
             except Exception as ce:
                 log.warning("cached surveillance list unreadable: %s", ce)
+            else:
+                when = _cached_surveillance_date(store)
+                what = f"from {when}" if when else "of unknown date"
+                warnings.append(
+                    f"surveillance list unavailable today: using the surveillance list {what}"
+                )
+                return symbols
         warnings.append(SURVEILLANCE_BANNER)
         return None
     if write_cache:
         try:
             store.write_bytes(SURVEILLANCE_CACHE, raw, "text/csv")
+            body = json.dumps({"source_date": source.isoformat()}).encode()
+            store.write_bytes(SURVEILLANCE_CACHE_DATE, body, "application/json")
         except Exception as e:  # cache is best-effort
             log.warning("could not cache the surveillance list: %s", e)
     return symbols
+
+
+def _cached_surveillance_date(store: Store) -> str | None:
+    try:
+        raw = store.read_bytes(SURVEILLANCE_CACHE_DATE)
+        if raw is None:
+            return None
+        return date.fromisoformat(json.loads(raw)["source_date"]).isoformat()
+    except Exception:
+        return None
