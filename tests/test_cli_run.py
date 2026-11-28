@@ -1,0 +1,135 @@
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import pytest
+from click.testing import CliRunner
+
+import mint.notify
+import mint.pipeline
+from mint.cli import main
+from mint.runs import acquire_lock
+from mint.store import LocalStore, S3Store
+
+IST = ZoneInfo("Asia/Kolkata")
+ENV_KEYS = (
+    "MINT_BUCKET",
+    "MINT_EMAIL_FROM",
+    "MINT_EMAIL_TO",
+    "MINT_GITHUB_REPO",
+    "MINT_GITHUB_REF",
+    "MINT_GITHUB_TOKEN",
+)
+
+
+@pytest.fixture
+def calls(monkeypatch):
+    for k in ENV_KEYS:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "ap-southeast-2")
+    got = Calls()
+
+    def fake_run_daily(as_of, deps, base_cfg, opts=None):
+        got.append((as_of, deps, opts))
+        return got.code[0]
+
+    monkeypatch.setattr(mint.pipeline, "run_daily", fake_run_daily)
+    return got
+
+
+class Calls(list):
+    code = None
+
+    def __init__(self):
+        super().__init__()
+        self.code = [0]
+
+
+def _today():
+    return datetime.now(IST).date()
+
+
+def test_past_date_against_s3_is_diagnostic(calls, monkeypatch):
+    monkeypatch.setenv("MINT_BUCKET", "b")
+    past = _today() - timedelta(days=3)
+    r = CliRunner().invoke(main, ["run", "--date", past.isoformat(), "--no-email"])
+    assert r.exit_code == 0, r.output
+    as_of, deps, opts = calls[-1]
+    assert as_of == past and opts.diagnostic is True
+    assert isinstance(deps.store, S3Store)
+
+
+def test_write_flag_makes_past_date_production(calls, monkeypatch):
+    monkeypatch.setenv("MINT_BUCKET", "b")
+    past = _today() - timedelta(days=3)
+    r = CliRunner().invoke(main, ["run", "--date", past.isoformat(), "--no-email", "--write"])
+    assert r.exit_code == 0, r.output
+    assert calls[-1][2].diagnostic is False
+
+
+def test_default_date_is_today_ist(calls, monkeypatch):
+    monkeypatch.setenv("MINT_BUCKET", "b")
+    r = CliRunner().invoke(main, ["run", "--no-email"])
+    assert r.exit_code == 0, r.output
+    as_of, deps, opts = calls[-1]
+    assert as_of == _today() and opts.diagnostic is False
+    assert deps.now().utcoffset() == timedelta(hours=5, minutes=30)
+
+
+def test_local_store_past_date_not_diagnostic(calls, tmp_path):
+    past = _today() - timedelta(days=3)
+    args = ["run", "--date", past.isoformat(), "--local-store", str(tmp_path), "--no-email"]
+    args += ["--local-inputs", str(tmp_path), "--out", str(tmp_path / "o.html"), "--resend"]
+    r = CliRunner().invoke(main, args)
+    assert r.exit_code == 0, r.output
+    _, deps, opts = calls[-1]
+    assert isinstance(deps.store, LocalStore) and deps.local_inputs == tmp_path
+    assert opts.diagnostic is False and opts.resend is True and opts.out == tmp_path / "o.html"
+    assert deps.email is None and deps.github is None
+
+
+def test_exit_code_propagates(calls, tmp_path):
+    calls.code[0] = 2
+    r = CliRunner().invoke(main, ["run", "--local-store", str(tmp_path), "--no-email"])
+    assert r.exit_code == 2
+
+
+def test_email_needs_sender_env(calls, tmp_path):
+    r = CliRunner().invoke(main, ["run", "--local-store", str(tmp_path)])
+    assert r.exit_code == 1
+    assert "MINT_EMAIL_FROM" in r.output
+    assert calls == []
+
+
+def test_email_wired_to_ses(calls, tmp_path, monkeypatch):
+    monkeypatch.setenv("MINT_EMAIL_FROM", "Mint <mint@example.test>")
+    monkeypatch.setenv("MINT_EMAIL_TO", "owner@example.test")
+    sent = []
+    monkeypatch.setattr(mint.notify, "send_email", lambda *a, **kw: sent.append(a) or "mid-1")
+    r = CliRunner().invoke(main, ["run", "--local-store", str(tmp_path)])
+    assert r.exit_code == 0, r.output
+    deps = calls[-1][1]
+    assert deps.email("s", "<p>h</p>", "t") == "mid-1"
+    assert sent == [("s", "<p>h</p>", "t", "Mint <mint@example.test>", "owner@example.test")]
+
+
+def test_github_from_env(calls, tmp_path, monkeypatch):
+    monkeypatch.setenv("MINT_GITHUB_REPO", "someone/somerepo")
+    monkeypatch.setenv("MINT_GITHUB_TOKEN", "tok")
+    r = CliRunner().invoke(main, ["run", "--local-store", str(tmp_path), "--no-email"])
+    assert r.exit_code == 0, r.output
+    assert calls[-1][1].github.label == "someone/somerepo@master"
+    monkeypatch.setenv("MINT_GITHUB_REF", "dev")
+    CliRunner().invoke(main, ["run", "--local-store", str(tmp_path), "--no-email"])
+    assert calls[-1][1].github.label == "someone/somerepo@dev"
+
+
+def test_force_unlock_removes_stale_lock(calls, tmp_path):
+    store = LocalStore(tmp_path)
+    d = _today()
+    assert acquire_lock(store, d, "crashed")
+    r = CliRunner().invoke(
+        main, ["run", "--local-store", str(tmp_path), "--no-email", "--force-unlock"]
+    )
+    assert r.exit_code == 0, r.output
+    assert store.read_bytes(f"runs/{d}/lock.json") is None
+    assert "removed stale lock" in r.output

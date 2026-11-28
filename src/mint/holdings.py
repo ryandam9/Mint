@@ -238,9 +238,11 @@ def evaluate_holdings(
     previous: HoldingState | None,
     check_symbols: set[str],
     as_of: date,
-    adjustments: list[Adjustment] | None = None,
+    *,
+    adjustments: list[Adjustment],
 ) -> tuple[list[HoldingVerdict], HoldingState]:
-    adjustments = adjustments or []
+    """``adjustments`` must be the same list given to ``adjust_lots`` (it rescales the
+    carried stop on a split day; omitting it would bring back a false EXIT)."""
     prev_verdicts = previous.verdicts if previous else {}
     prev_stops = previous.stops if previous else {}
     verdicts: list[HoldingVerdict] = []

@@ -233,7 +233,16 @@ def test_split_on_as_of_rescales_prev_stop_not_exit():
     adj = [Adjustment("INFY", AS_OF, 0.5, "share_count")]
     feats = pd.DataFrame([feat(close=520.0, ema20=515.0, ema50=505.0)], index=["INFY"])
     v, st = evaluate_holdings(
-        [p], feats, flat_hist(close=520.0), 0.02, {"IT": 0.02}, CFG, prev, set(), AS_OF, adj
+        [p],
+        feats,
+        flat_hist(close=520.0),
+        0.02,
+        {"IT": 0.02},
+        CFG,
+        prev,
+        set(),
+        AS_OF,
+        adjustments=adj,
     )
     assert v[0].verdict != "EXIT"
     assert st.stops["INFY"].computed_stop == pytest.approx(500.0)
@@ -299,7 +308,16 @@ def test_short_history_fallback_stop():
     assert compute_stop(p, h, float("nan"), CFG, D0) == pytest.approx(92.0)
     f = feat(close=95.0, atr14=np.nan, ema20=np.nan, ema50=np.nan)
     v, state = evaluate_holdings(
-        [p], pd.DataFrame([f], index=["INFY"]), h, 0.0, {"IT": 0.0}, CFG, None, set(), AS_OF
+        [p],
+        pd.DataFrame([f], index=["INFY"]),
+        h,
+        0.0,
+        {"IT": 0.0},
+        CFG,
+        None,
+        set(),
+        AS_OF,
+        adjustments=[],
     )
     assert v[0].stop == pytest.approx(92.0)
     assert v[0].verdict == "HOLD"
@@ -309,7 +327,16 @@ def test_short_history_fallback_stop():
 def _run(p, f, h, prev=None, check=frozenset(), nifty=0.02, ind=None):
     feats = pd.DataFrame([f], index=[p.symbol])
     return evaluate_holdings(
-        [p], feats, h, nifty, {"IT": 0.02} if ind is None else ind, CFG, prev, set(check), AS_OF
+        [p],
+        feats,
+        h,
+        nifty,
+        {"IT": 0.02} if ind is None else ind,
+        CFG,
+        prev,
+        set(check),
+        AS_OF,
+        adjustments=[],
     )
 
 
@@ -340,7 +367,16 @@ def test_missing_today_is_no_data():
     p = pos()
     prev = HoldingState(AS_OF, {}, {"INFY": StopState(400.0, D0, p.lot_identities, AS_OF)})
     v, state = evaluate_holdings(
-        [p], pd.DataFrame(columns=list(feat().index)), flat_hist(), 0.0, {}, CFG, prev, set(), AS_OF
+        [p],
+        pd.DataFrame(columns=list(feat().index)),
+        flat_hist(),
+        0.0,
+        {},
+        CFG,
+        prev,
+        set(),
+        AS_OF,
+        adjustments=[],
     )
     assert v[0].verdict == "NO DATA"
     assert v[0].signals[0].reason == "no price today — check the symbol"
@@ -369,3 +405,15 @@ def test_evaluate_uses_new_anchor_when_lot_added():
     assert state.stops["INFY"].anchor_date == new[0]
     assert state.stops["INFY"].computed_stop == pytest.approx(505.0)
     assert v[0].verdict == "HOLD"
+
+
+def test_adjustments_is_required_keyword():
+    p = pos()
+    feats = pd.DataFrame([feat()], index=["INFY"])
+    args = ([p], feats, flat_hist(), 0.0, {}, CFG, None, set(), AS_OF)
+    with pytest.raises(TypeError):
+        evaluate_holdings(*args)  # forgetting adjustments must not silently mean "none"
+    with pytest.raises(TypeError):
+        evaluate_holdings(*args, [])  # positional is not accepted either
+    v, _ = evaluate_holdings(*args, adjustments=[])
+    assert v[0].symbol == "INFY"

@@ -105,3 +105,108 @@ def backfill(days: int | None, end_: datetime | None, local_store: str | None) -
         click.echo(f"notice: {msg}")
     for a in adjustments:
         click.echo(f"adjustment {a.symbol} {a.ex_date.isoformat()} {a.factor:.4f} {a.kind}")
+
+
+@main.command()
+@click.option(
+    "--date",
+    "date_",
+    type=click.DateTime(["%Y-%m-%d"]),
+    default=None,
+    help="Session date (default: today in Asia/Kolkata).",
+)
+@click.option(
+    "--local-store",
+    type=click.Path(file_okay=False),
+    default=None,
+    help="Use a local directory instead of the S3 bucket (MINT_BUCKET).",
+)
+@click.option(
+    "--local-inputs",
+    type=click.Path(file_okay=False, exists=True),
+    default=None,
+    help="Read holdings.csv / config.yaml from this directory first.",
+)
+@click.option("--no-email", is_flag=True, help="Do not send the report.")
+@click.option(
+    "--out",
+    type=click.Path(dir_okay=False),
+    default=None,
+    help="Also write the HTML report to this file.",
+)
+@click.option(
+    "--write", is_flag=True, help="Allow a past-date run against S3 to write production state."
+)
+@click.option(
+    "--resend", is_flag=True, help="Send even if already accepted (diagnostic runs: send at all)."
+)
+@click.option("--force-unlock", is_flag=True, help="Delete a stale lock for the date first.")
+def run(
+    date_: datetime | None,
+    local_store: str | None,
+    local_inputs: str | None,
+    no_email: bool,
+    out: str | None,
+    write: bool,
+    resend: bool,
+    force_unlock: bool,
+) -> None:
+    """Run the daily pipeline for one session and email the report."""
+    import logging
+    from pathlib import Path
+
+    from mint import notify, pipeline
+    from mint.inputs import GithubFiles
+    from mint.runs import force_unlock as remove_lock
+    from mint.store import LocalStore, S3Store
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    ist = ZoneInfo("Asia/Kolkata")
+
+    def now() -> datetime:
+        return datetime.now(ist)
+
+    today = now().date()
+    d = date_.date() if date_ is not None else today
+    if local_store:
+        store = LocalStore(Path(local_store))
+    else:
+        store = S3Store(os.environ["MINT_BUCKET"])
+    # Spec §9.1: a past-date run against production is read-only unless told to write.
+    diagnostic = local_store is None and d != today and not write
+
+    email = None
+    if not no_email and (resend or not diagnostic):
+        sender, recipient = os.environ.get("MINT_EMAIL_FROM"), os.environ.get("MINT_EMAIL_TO")
+        if not sender or not recipient:
+            click.echo("MINT_EMAIL_FROM and MINT_EMAIL_TO must be set (or pass --no-email)")
+            sys.exit(1)
+
+        def email(subject: str, html: str, text: str) -> str:
+            return notify.send_email(subject, html, text, sender, recipient)
+
+    github = None
+    repo, token = os.environ.get("MINT_GITHUB_REPO"), os.environ.get("MINT_GITHUB_TOKEN")
+    if repo and token:
+        github = GithubFiles(repo, os.environ.get("MINT_GITHUB_REF") or "master", token)
+    elif repo:
+        click.echo("MINT_GITHUB_REPO set without MINT_GITHUB_TOKEN: GitHub inputs disabled")
+
+    if force_unlock:
+        removed = remove_lock(store, d)
+        click.echo(f"removed stale lock for {d}" if removed else f"no lock for {d}")
+
+    cfg = default_config()
+    deps = pipeline.Deps(
+        store=store,
+        archive=NseArchive(
+            timeout_s=cfg.run.http_timeout_s, surveillance_url=cfg.run.surveillance_url
+        ),
+        github=github,
+        local_inputs=Path(local_inputs) if local_inputs else None,
+        email=email,
+        now=now,
+        sleep=time.sleep,
+    )
+    opts = pipeline.RunOptions(diagnostic=diagnostic, resend=resend, out=Path(out) if out else None)
+    sys.exit(pipeline.run_daily(d, deps, cfg, opts))

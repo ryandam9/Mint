@@ -180,6 +180,11 @@ class GithubFiles:
         self._token = token
         self._client = client or httpx.Client(timeout=GITHUB_TIMEOUT)
 
+    @property
+    def label(self) -> str:
+        """``owner/repo@ref`` for logs (never the token)."""
+        return f"{self._repo}@{self._ref}"
+
     def get(self, path: str) -> str | None:
         """File text, or None on 404, any non-200 status or transport error."""
         url = f"https://api.github.com/repos/{self._repo}/contents/{path}"
