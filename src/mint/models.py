@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
+from typing import Literal
 
 
 @dataclass(frozen=True)
@@ -33,3 +34,23 @@ class InputIssue:
     file: str
     line: int
     message: str
+
+
+@dataclass(frozen=True)
+class Signal:
+    name: str
+    strength: Literal["exit", "strong", "warning", "partial"]
+    reason: str
+
+
+@dataclass(frozen=True)
+class HoldingVerdict:
+    symbol: str
+    verdict: Literal["EXIT", "WATCH", "BOOK PARTIAL", "HOLD", "NO DATA", "CHECK"]
+    signals: list[Signal]
+    close: float | None
+    pnl_pct: float | None
+    stop: float | None
+    quantity: int
+    avg_price: float
+    previous_verdict: str | None
