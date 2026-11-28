@@ -72,9 +72,10 @@ may be copied from it, never referenced.
   (~$40+/month — explicitly ruled out on cost). S3 via a free gateway endpoint.
 - **Sizing:** small (0.5 vCPU; memory from measured peak with headroom). The
   run is network-bound, not compute-bound.
-- **Region:** builder's call, tested early — `ap-south-1` (Mumbai) is the
-  default proposal as it is closest to NSE, but whichever region NSE's archive
-  answers reliably from wins (see §6 risk).
+- **Region:** **`ap-southeast-2` (Sydney)** — owner's decision. All Mint AWS
+  resources (including the SES identity) live there. NSE archive downloads
+  were verified from a non-AWS cloud host on 2026-11-28 (§6); the first build
+  step re-confirms from a Fargate task in Sydney.
 - **Cost ceiling:** AWS spend should stay in the low single-digit USD per
   month. Avoid anything always-on or per-hour (NAT, EFS, load balancers,
   Secrets Manager — use SSM Parameter Store SecureString, which is free).
@@ -144,6 +145,14 @@ never crash the run.
 | ASM / GSM surveillance lists | NSE downloads | previous day's list | No — warn if stale |
 | Corporate announcements, board meetings, results dates | NSE corporate announcements & event calendar | BSE announcements (map via ISIN) | No — warn if unavailable |
 | News | Claude's web search (Track B); Google News RSS per company | — | No |
+
+**Reachability test (2026-11-28, from a non-AWS cloud container):** the full
+bhavcopy with delivery % (`sec_bhavdata_full_DDMMYYYY.csv`), the UDiFF
+bhavcopy, a year-old bhavcopy, the index close file and `EQUITY_L.csv` all
+downloaded from `nsearchives.nseindia.com` (HTTP 200, < 1.2 s, no throttling
+over consecutive requests). `www.nseindia.com` (site and JSON APIs, incl.
+corporate announcements) refused (403 / redirect). The ASM list URL tried was
+wrong (404) — correct URL to be found during build.
 
 **Known risk:** NSE's website blocks automated and cloud traffic (the owner
 has already seen NSE reject scripted downloads from home). The archive files
@@ -367,11 +376,12 @@ history so thresholds can be tuned before trusting them.
   subscription).
 - Runs on **AWS ECS Fargate**, no NAT Gateway, minimal spend; report by
   **email via SES** (no Telegram).
+- **AWS region `ap-southeast-2` (Sydney).**
 - **Everything lives in Mint.** `stocks-public` is reference only — copy
   patterns, share nothing.
 
 ## 14. Builder's calls (proposed by Claude, owner may override)
-- 19:00 IST schedule; `ap-south-1` as default region pending reachability test.
+- 19:00 IST schedule.
 - Owner inputs stay in the GitHub repo, read via a read-only token.
 - SSM Parameter Store instead of Secrets Manager (free).
 - Claude spend cap $1/day (~$25/month).
