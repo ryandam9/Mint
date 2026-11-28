@@ -30,6 +30,7 @@ from mint.inputs import (
     GithubFiles,
     adjust_lots,
     aggregate,
+    decode_text,
     fetch_input,
     parse_holdings,
 )
@@ -240,21 +241,49 @@ def run_daily(as_of: date, deps: Deps, base_cfg: Config, opts: RunOptions | None
 
 
 def _load_config(deps: Deps, base_cfg: Config, warnings: list[str]) -> tuple[Config, str | None]:
-    """Config from local inputs → GitHub → cached copy → ``base_cfg``.
+    return resolve_config(deps.github, deps.store, deps.local_inputs, base_cfg, warnings)
+
+
+def resolve_config(
+    github: GithubFiles | None,
+    store: Store | None,
+    local_inputs: Path | None,
+    base_cfg: Config,
+    warnings: list[str],
+) -> tuple[Config, str | None]:
+    """Config from local inputs → GitHub → cached copy → ``base_cfg`` (also used by
+    ``mint backfill`` / ``mint probe``; ``store`` None skips the cache).
 
     Nothing is written here (a non-session day must not write); returns the GitHub text to
-    cache as the last-good copy once the run holds its lock — only if it parsed.
+    cache as the last-good copy once the run holds its lock — only if it parsed. Invalid
+    GitHub text falls back to the cached last-good copy, then to ``base_cfg``.
     """
-    text, source = fetch_input(
-        CONFIG_FILE, deps.github, deps.store, deps.local_inputs, write_cache=False
-    )
+    if store is None:
+        text, source = None, "missing"
+        if local_inputs is not None and (Path(local_inputs) / CONFIG_FILE).is_file():
+            text, source = decode_text((Path(local_inputs) / CONFIG_FILE).read_bytes()), "local"
+        elif github is not None:
+            text = github.get(CONFIG_FILE)
+            source = "github" if text is not None else "missing"
+    else:
+        text, source = fetch_input(CONFIG_FILE, github, store, local_inputs, write_cache=False)
     if text is None:
         return base_cfg, None
-    if source == "cache" and deps.github is not None:
+    if source == "cache" and github is not None:
         warnings.append("config.yaml: GitHub unavailable, using the last saved copy")
     try:
         cfg = load_config(text)
     except Exception as e:
+        # never cached: the last good copy stays the fallback for the next run too
+        cached = store.read_bytes(f"inputs/{CONFIG_FILE}") if store is not None else None
+        if source == "github" and cached is not None:
+            try:
+                cfg = load_config(decode_text(cached))
+            except Exception as ce:
+                log.warning("cached config.yaml is invalid too: %s", ce)
+            else:
+                warnings.append(f"config.yaml is invalid ({e}); using the last good copy")
+                return cfg, None
         warnings.append(f"config.yaml is invalid ({e}); using the default configuration")
         return base_cfg, None
     log.info("config.yaml from %s", source)

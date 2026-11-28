@@ -65,3 +65,51 @@ def test_poll_until_must_precede_hard_deadline():
     with pytest.raises(ValueError, match="poll_until_ist.*hard_deadline_ist"):
         load_config("run:\n  poll_until_ist: '23:30'\n  hard_deadline_ist: '23:00'\n")
     assert load_config("run:\n  poll_until_ist: '21:00'\n").run.poll_until_ist == "21:00"
+
+
+@pytest.mark.parametrize(
+    ("text", "key"),
+    [
+        ('holdings:\n  max_loss_pct: "8%"\n', "holdings.max_loss_pct"),
+        ('universe:\n  min_close: "20"\n', "universe.min_close"),
+        ("universe:\n  min_close: true\n", "universe.min_close"),
+        ("universe:\n  min_history_days: 60.5\n", "universe.min_history_days"),
+        ("universe:\n  series: EQ\n", "universe.series"),
+        ("universe:\n  series: [EQ, 5]\n", r"universe.series\[1\]"),
+        ("scoring:\n  rsi_healthy: [50]\n", "scoring.rsi_healthy"),
+        ("scoring:\n  rsi_healthy: [50, high]\n", r"scoring.rsi_healthy\[1\]"),
+        ("scoring:\n  top_n_ideas: null\n", "scoring.top_n_ideas"),
+        ("run:\n  poll_until_ist: 21:30\n", "run.poll_until_ist"),
+        ("run:\n  surveillance_url: 5\n", "run.surveillance_url"),
+        ("scoring:\n  weights: {trend: abc}\n", "scoring.weights.trend"),
+        ("holidays: 2026-12-25\n", "holidays"),
+        ("holidays: [2026-12-25, christmas]\n", r"holidays\[1\]"),
+        ("extra_sessions: [5]\n", r"extra_sessions\[0\]"),
+    ],
+)
+def test_wrong_types_rejected_with_dotted_key(text, key):
+    with pytest.raises(ValueError, match=key):
+        load_config(text)
+
+
+def test_int_accepted_for_float_and_coerced():
+    cfg = load_config("holdings:\n  max_loss_pct: 5\n  trailing_atr_multiple: 3\n")
+    assert cfg.holdings.max_loss_pct == 5.0 and isinstance(cfg.holdings.max_loss_pct, float)
+    assert load_config("run:\n  surveillance_url: null\n").run.surveillance_url is None
+
+
+def test_unknown_weight_rejected():
+    with pytest.raises(ValueError, match=r"scoring\.weights\.trnd"):
+        load_config("scoring:\n  weights: {trnd: 30}\n")
+
+
+def test_weights_must_sum_to_100():
+    with pytest.raises(ValueError, match=r"scoring\.weights.*100"):
+        load_config("scoring:\n  weights: {trend: 40}\n")
+    w = "{trend: 40, momentum: 5, relative_strength: 25, breakout: 20, accumulation: 10}"
+    assert load_config(f"scoring:\n  weights: {w}\n").scoring.weights["trend"] == 40
+
+
+def test_breakout_lookbacks_removed():
+    with pytest.raises(ValueError, match="scoring.breakout_lookbacks"):
+        load_config("scoring:\n  breakout_lookbacks: [20, 55]\n")

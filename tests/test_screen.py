@@ -34,7 +34,6 @@ SCFG = ScoringConfig(
     },
     rsi_healthy=(50, 70),
     rsi_overbought=75,
-    breakout_lookbacks=(20, 55),
     breakout_volume_multiple=1.5,
     chase_gain_pct=8,
     chase_penalty=15,

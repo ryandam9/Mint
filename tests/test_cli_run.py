@@ -172,3 +172,99 @@ def test_force_unlock_error_is_clean(calls, tmp_path, monkeypatch):
     assert r.exception is None or isinstance(r.exception, SystemExit)
     assert "could not remove the lock" in r.output and "AccessDenied" in r.output
     assert calls == []
+
+
+# --- backfill / probe load the owner's config like `run` ---------------------------------
+
+
+class _Gh:
+    label = "o/r@master"
+
+    def __init__(self, files):
+        self.files = files
+
+    def get(self, path):
+        return self.files.get(path)
+
+
+def _capture_backfill(monkeypatch):
+    import mint.history
+    import mint.runs
+
+    seen = {}
+
+    def fake_backfill(nse, end, n, cal, params, notices):
+        from mint.history import empty_history, empty_index_history
+
+        seen.update(end=end, n=n, cal=cal)
+        return empty_history(), [], empty_index_history()
+
+    monkeypatch.setattr(mint.history, "backfill", fake_backfill)
+    monkeypatch.setattr(mint.runs, "write_backfill_snapshot", lambda *a: "snapshots/x/backfill/")
+    return seen
+
+
+def test_backfill_uses_local_inputs_config(calls, tmp_path, monkeypatch):
+    seen = _capture_backfill(monkeypatch)
+    inputs = tmp_path / "in"
+    inputs.mkdir()
+    (inputs / "config.yaml").write_text(
+        "holidays: ['2026-11-27']\nrun:\n  history_trading_days: 33\n"
+    )
+    r = CliRunner().invoke(
+        main,
+        ["backfill", "--end", "2026-11-30", "--local-store", str(tmp_path / "s"),
+         "--local-inputs", str(inputs)],
+    )  # fmt: skip
+    assert r.exit_code == 0, r.output
+    assert seen["n"] == 33
+    assert not seen["cal"].is_session(datetime(2026, 11, 27).date())
+
+
+def test_backfill_uses_github_then_cached_config(calls, tmp_path, monkeypatch):
+    import mint.cli
+
+    seen = _capture_backfill(monkeypatch)
+    monkeypatch.setenv("MINT_GITHUB_REPO", "o/r")
+    monkeypatch.setenv("MINT_GITHUB_TOKEN", "t")
+    gh = _Gh({"config.yaml": "run:\n  history_trading_days: 44\n"})
+    monkeypatch.setattr(mint.cli, "_github_from_env", lambda: gh)
+    store = tmp_path / "s"
+    args = ["backfill", "--end", "2026-11-30", "--local-store", str(store)]
+    r = CliRunner().invoke(main, args)
+    assert r.exit_code == 0, r.output
+    assert seen["n"] == 44
+    # GitHub down: the cached last-good copy written by a `run` is used
+    LocalStore(store).write_bytes("inputs/config.yaml", b"run:\n  history_trading_days: 55\n")
+    gh.files = {}
+    r = CliRunner().invoke(main, args)
+    assert r.exit_code == 0, r.output
+    assert seen["n"] == 55
+    assert "last saved copy" in r.output
+
+
+def test_probe_uses_owner_config(calls, tmp_path, monkeypatch):
+    import mint.cli
+
+    seen = {}
+
+    class Fake:
+        def __init__(self, timeout_s, surveillance_url):
+            seen["url"] = surveillance_url
+
+        def bhavcopy(self, d):
+            seen["d"] = d
+            return None
+
+        index_close = surveillance = bhavcopy
+
+        def industry_list(self):
+            return None
+
+    monkeypatch.setattr(mint.cli, "NseArchive", Fake)
+    inputs = tmp_path / "in"
+    inputs.mkdir()
+    (inputs / "config.yaml").write_text("run:\n  surveillance_url: https://x.test/s.csv\n")
+    r = CliRunner().invoke(main, ["probe", "--date", "2026-11-27", "--local-inputs", str(inputs)])
+    assert r.exit_code == 2, r.output
+    assert seen["url"] == "https://x.test/s.csv"

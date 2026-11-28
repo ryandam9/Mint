@@ -596,6 +596,27 @@ def test_github_inputs_cached_and_fallback(env, results):
     assert any("holdings.csv" in w and "last saved copy" in w for w in r.warnings)
 
 
+def test_mistyped_github_config_not_cached_and_last_good_used(env, results):
+    gh = FakeGithub({"config.yaml": "scoring:\n  top_n_ideas: 3\n"})
+    assert env.run(D1, github=gh, local_inputs=None) == 0
+    good = env.store.read_bytes("inputs/config.yaml")
+    gh.files["config.yaml"] = 'holdings:\n  max_loss_pct: "8%"\n'
+    assert env.run(D2, github=gh, local_inputs=None) == 0
+    assert env.store.read_bytes("inputs/config.yaml") == good  # bad text never cached
+    r = results[-1]
+    assert len(r.buy_ideas) == 3  # the last good copy, not the defaults
+    assert any("holdings.max_loss_pct" in w and "last good copy" in w for w in r.warnings)
+
+
+def test_mistyped_config_without_cache_uses_defaults(env, results):
+    gh = FakeGithub({"config.yaml": 'universe:\n  min_close: "20"\n'})
+    assert env.run(D1, github=gh, local_inputs=None) == 0
+    assert env.store.read_bytes("inputs/config.yaml") is None
+    assert any(
+        "universe.min_close" in w and "default configuration" in w for w in results[-1].warnings
+    )
+
+
 def test_holiday_with_github_config_writes_nothing(env):
     gh = FakeGithub({"config.yaml": f"holidays: ['{D1}']\n"})
     before = sorted(p.relative_to(env.root) for p in env.root.rglob("*"))

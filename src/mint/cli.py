@@ -28,6 +28,45 @@ def main() -> None:
     """Mint: daily NSE stock advisor."""
 
 
+def _github_from_env():
+    """GitHub inputs from MINT_GITHUB_REPO/TOKEN/REF, or None."""
+    from mint.inputs import GithubFiles
+
+    repo, token = os.environ.get("MINT_GITHUB_REPO"), os.environ.get("MINT_GITHUB_TOKEN")
+    if repo and token:
+        return GithubFiles(repo, os.environ.get("MINT_GITHUB_REF") or "master", token)
+    if repo:
+        click.echo("MINT_GITHUB_REPO set without MINT_GITHUB_TOKEN: GitHub inputs disabled")
+    return None
+
+
+def _owner_config(store, local_inputs: str | None):
+    """The owner's config the way `run` loads it (local → GitHub → cache → default)."""
+    from pathlib import Path
+
+    from mint.pipeline import resolve_config
+
+    warnings: list[str] = []
+    cfg, _ = resolve_config(
+        _github_from_env(),
+        store,
+        Path(local_inputs) if local_inputs else None,
+        default_config(),
+        warnings,
+    )
+    for w in warnings:
+        click.echo(f"warning: {w}")
+    return cfg
+
+
+_LOCAL_INPUTS = click.option(
+    "--local-inputs",
+    type=click.Path(file_okay=False, exists=True),
+    default=None,
+    help="Read config.yaml from this directory first.",
+)
+
+
 def _probe_one(name: str, fetch: Callable[[], bytes | None], parse) -> tuple[str, bool]:
     t0 = time.monotonic()
     try:
@@ -47,9 +86,15 @@ def _probe_one(name: str, fetch: Callable[[], bytes | None], parse) -> tuple[str
 
 @main.command()
 @click.option("--date", "date_", type=click.DateTime(["%Y-%m-%d"]), default=None)
-def probe(date_: datetime | None) -> None:
+@_LOCAL_INPUTS
+def probe(date_: datetime | None, local_inputs: str | None) -> None:
     """Fetch the NSE archive resources for a session and report status (read-only)."""
-    cfg = default_config()
+    store = None
+    if os.environ.get("MINT_BUCKET"):
+        from mint.store import S3Store
+
+        store = S3Store(os.environ["MINT_BUCKET"])
+    cfg = _owner_config(store, local_inputs)
     if date_ is not None:
         d: date = date_.date()
     else:
@@ -69,7 +114,10 @@ def probe(date_: datetime | None) -> None:
 @click.option("--days", type=int, default=None, help="Trading days (default: config).")
 @click.option("--end", "end_", type=click.DateTime(["%Y-%m-%d"]), default=None)
 @click.option("--local-store", type=click.Path(file_okay=False), default=None)
-def backfill(days: int | None, end_: datetime | None, local_store: str | None) -> None:
+@_LOCAL_INPUTS
+def backfill(
+    days: int | None, end_: datetime | None, local_store: str | None, local_inputs: str | None
+) -> None:
     """Build adjusted price history and write it as the first snapshot."""
     import logging
     from pathlib import Path
@@ -79,7 +127,11 @@ def backfill(days: int | None, end_: datetime | None, local_store: str | None) -
     from mint.store import LocalStore, S3Store
 
     logging.basicConfig(level=logging.WARNING, format="%(message)s")
-    cfg = default_config()
+    if local_store:
+        store = LocalStore(Path(local_store))
+    else:
+        store = S3Store(os.environ["MINT_BUCKET"])
+    cfg = _owner_config(store, local_inputs)
     cal = Calendar.from_config(cfg)
     n = days or cfg.run.history_trading_days
     if end_ is not None:
@@ -87,10 +139,6 @@ def backfill(days: int | None, end_: datetime | None, local_store: str | None) -
     else:
         today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
         end = cal.previous_session(today + timedelta(days=1))
-    if local_store:
-        store = LocalStore(Path(local_store))
-    else:
-        store = S3Store(os.environ["MINT_BUCKET"])
     nse = NseArchive(timeout_s=cfg.run.http_timeout_s, surveillance_url=cfg.run.surveillance_url)
     notices: list[str] = []
     history, adjustments, index_history = run_backfill(nse, end, n, cal, cfg.history, notices)
@@ -154,7 +202,6 @@ def run(
     from pathlib import Path
 
     from mint import notify, pipeline, runs
-    from mint.inputs import GithubFiles
     from mint.store import LocalStore, S3Store
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -182,12 +229,7 @@ def run(
         def email(subject: str, html: str, text: str) -> str:
             return notify.send_email(subject, html, text, sender, recipient)
 
-    github = None
-    repo, token = os.environ.get("MINT_GITHUB_REPO"), os.environ.get("MINT_GITHUB_TOKEN")
-    if repo and token:
-        github = GithubFiles(repo, os.environ.get("MINT_GITHUB_REF") or "master", token)
-    elif repo:
-        click.echo("MINT_GITHUB_REPO set without MINT_GITHUB_TOKEN: GitHub inputs disabled")
+    github = _github_from_env()
 
     if force_unlock and diagnostic:
         click.echo("--force-unlock is refused for a read-only diagnostic run (add --write)")
