@@ -511,6 +511,15 @@ history so thresholds can be tuned before trusting them.
 - S3 as Mint's state store (history, notes, scorecard, reports).
 - Scorecard and backtest.
 
+## 15a. Prior art to borrow from
+- **Track B (Plan 3):** consider the bull-vs-bear debate pattern from
+  TauricResearch/TradingAgents — the agent argues both sides before giving a
+  verdict, to reduce one-sided calls.
+- **Scoring (Plan 2 tuning):** review PKScreener's (pkjmesra/PKScreener)
+  breakout / VCP / consolidation setup definitions when tuning §7.2.
+- Not adopted: NSE scraper libraries (jugaad-data etc.) — the archive files
+  work with plain HTTP, and a scraper dependency breaks when NSE's site changes.
+
 ## 15. Left to the builder
 Code structure, indicator library vs own implementation, exact score weights
 (tuned by backtest), email HTML styling, model choice per tier, retry/backoff
