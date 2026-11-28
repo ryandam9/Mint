@@ -85,3 +85,23 @@ def test_features_days_above_ema20_and_deliv():
     few = [np.nan] * 37 + [50.0] * 3 + [30.0]
     r2 = compute_features(make_hist("AAA", closes, deliv=few), AS_OF, {}).loc["AAA"]
     assert np.isnan(r2["deliv_avg20"])
+
+
+def test_features_days_above_ema20_long_streak_old_breach():
+    # 101 sessions: dip at k=80, then rising to today; true streak = 79 (k=1..79)
+    closes = np.r_[np.linspace(100, 200, 21), [50.0], np.linspace(120, 400, 79)]
+    assert len(closes) == 101
+    r = compute_features(make_hist("AAA", closes), AS_OF, {}).loc["AAA"]
+    # brute force: count back from yesterday while close > ema20
+    c = pd.Series(closes)
+    above = (c > c.ewm(span=20, adjust=False).mean()).to_numpy()[:-1][::-1]
+    expected = int(np.argmin(above)) if not above.all() else len(above)
+    assert expected > 55  # exercises the old 55-session cutoff
+    assert r["days_above_ema20"] == expected
+
+
+def test_features_ignores_rows_after_as_of():
+    h = make_hist("AAA", [100.0] * 30, end=date(2026, 7, 7))
+    f = compute_features(h, AS_OF, {})
+    assert f.loc["AAA", "days_history"] == 25
+    assert f.loc["AAA", "close"] == 100.0

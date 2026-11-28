@@ -25,3 +25,22 @@ def test_atr_known_values():
     close = pd.Series([9.0, 8.0, 10.0])
     # Wilder n=2 (alpha 0.5, seeded by first TR): 2, 2.5, 3.25
     assert np.allclose(atr(high, low, close, n=2), [2.0, 2.5, 3.25])
+
+
+def test_grouped_matches_per_symbol():
+    rng = np.random.default_rng(1)
+    parts = []
+    for name in ("A", "B"):
+        c = 100 + np.cumsum(rng.normal(0, 2, 60))
+        parts.append(pd.DataFrame({"s": name, "c": c, "h": c + 1.5, "l": c - 1.2}))
+    df = pd.concat(parts).sort_index(kind="stable").reset_index(drop=True)  # interleaved
+    df = pd.concat([df[df.s == "A"], df[df.s == "B"]]).reset_index(drop=True)
+    for fn, args in (
+        (ema, lambda d: (d.c, 20)),
+        (rsi, lambda d: (d.c, 14)),
+        (atr, lambda d: (d.h, d.l, d.c, 14)),
+    ):
+        got = fn(*args(df), groups=df.s)
+        for name in ("A", "B"):
+            d = df[df.s == name]
+            assert np.allclose(got[d.index], fn(*args(d)), equal_nan=True)

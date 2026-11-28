@@ -76,8 +76,9 @@ def compute_features(
         ref = df[df["k"] == back].set_index("symbol")["close"]
         out[col] = last["close"] / ref - 1
 
-    above = prior.assign(bad=~(prior["close"] > prior["ema20"]))
-    first_bad = above[above["bad"]].groupby("symbol")["k"].min()
+    older = df[df["k"] >= 1]
+    bad = older[~(older["close"] > older["ema20"])]
+    first_bad = bad.groupby("symbol")["k"].min()
     out["days_above_ema20"] = (first_bad.reindex(out.index) - 1).fillna(out["days_history"] - 1)
     not_down = df[~(df["close"] < df["prev_close"])]
     first_up = not_down.groupby("symbol")["k"].min()
