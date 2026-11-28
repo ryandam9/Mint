@@ -67,3 +67,10 @@ def test_local_store_conditional_writes(tmp_path):
 @mock_aws
 def test_s3_store_conditional_writes():
     _check_conditionals(S3Store("mint-test-b", client=_bucket()))
+
+
+def test_s3_store_default_client_has_timeouts(monkeypatch):
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "ap-southeast-2")
+    cfg = S3Store("mint-test-b")._client.meta.config
+    assert cfg.connect_timeout == 30 and cfg.read_timeout == 30
+    assert cfg.retries["total_max_attempts"] == 3  # botocore: max_attempts=2 retries + 1

@@ -192,6 +192,9 @@ def run(
     elif repo:
         click.echo("MINT_GITHUB_REPO set without MINT_GITHUB_TOKEN: GitHub inputs disabled")
 
+    if force_unlock and diagnostic:
+        click.echo("--force-unlock is refused for a read-only diagnostic run (add --write)")
+        sys.exit(1)
     if force_unlock:
         removed = remove_lock(store, d)
         click.echo(f"removed stale lock for {d}" if removed else f"no lock for {d}")
@@ -199,8 +202,9 @@ def run(
     cfg = default_config()
     deps = pipeline.Deps(
         store=store,
-        archive=NseArchive(
-            timeout_s=cfg.run.http_timeout_s, surveillance_url=cfg.run.surveillance_url
+        archive=None,
+        archive_factory=lambda c: NseArchive(
+            timeout_s=c.run.http_timeout_s, surveillance_url=c.run.surveillance_url
         ),
         github=github,
         local_inputs=Path(local_inputs) if local_inputs else None,

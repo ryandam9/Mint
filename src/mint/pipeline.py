@@ -3,6 +3,7 @@ holdings → report → snapshot → email → pointer (spec §4, §6.2, §9.1).
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import logging
 import os
@@ -49,10 +50,12 @@ from mint.runs import (
     Snapshot,
     acquire_lock,
     base_session,
+    diagnostic_base,
     load_snapshot,
     new_run_id,
     publish_pointer,
     read_email_record,
+    read_lock,
     read_pointer,
     release_lock,
     should_send,
@@ -87,13 +90,15 @@ MAX_ISSUE_SYMBOLS = 5
 @dataclass
 class Deps:
     store: Store
-    archive: NseArchive
+    archive: NseArchive | None  # None when archive_factory builds it from the loaded config
     github: GithubFiles | None
     local_inputs: Path | None
     email: Callable[[str, str, str], str] | None  # (subject, html, text) -> SES message id
     now: Callable[[], datetime]
     sleep: Callable[[float], None]
     exit_fn: Callable[[int], None] = os._exit  # watchdog's hard exit (injected in tests)
+    # Builds the archive from the *loaded* config (surveillance_url, http_timeout_s).
+    archive_factory: Callable[[Config], NseArchive] | None = None
 
 
 @dataclass(frozen=True)
@@ -188,13 +193,24 @@ def run_daily(as_of: date, deps: Deps, base_cfg: Config, opts: RunOptions | None
         if cfg.run.hard_deadline_ist != base_cfg.run.hard_deadline_ist:
             watchdog.cancel()
             watchdog = start_watchdog(hard_deadline(cfg, deps.now()), deps.now, deps.exit_fn)
+        if deps.archive_factory is not None:
+            deps = dataclasses.replace(deps, archive=deps.archive_factory(cfg))
+        if deps.archive is None:
+            raise RuntimeError("Deps needs an archive or an archive_factory")
         cal = Calendar.from_config(cfg)
         if not cal.is_session(as_of):
             log.info("%s is not an NSE session: nothing to do", as_of)
             return 0
         if not opts.diagnostic:
             if not acquire_lock(deps.store, as_of, run_id, deps.now()):
-                log.info("another run holds the lock for %s: exiting", as_of)
+                holder = read_lock(deps.store, as_of) or {}
+                log.info(
+                    "another run holds the lock for %s (run_id %s, taken at %s): exiting; "
+                    "use --force-unlock if that run is dead",
+                    as_of,
+                    holder.get("run_id", "?"),
+                    holder.get("at", "?"),
+                )
                 return 0
             locked = True
             if config_text is not None:
@@ -275,12 +291,23 @@ def _run(
 
     # 2. state from the previous completed session
     pointer, etag = read_pointer(store)
-    base = base_session(pointer, as_of)
+    if opts.diagnostic:
+        dbase = diagnostic_base(pointer, as_of)
+        base = None if dbase is None else dbase[:2]
+        truncate = dbase is not None and dbase[2]
+    else:
+        base, truncate = base_session(pointer, as_of), False
     if base is None:
         raise RuntimeError("no snapshot in the store (current.json missing): run `mint backfill`")
     base_date, base_prefix = base
     snap = load_snapshot(store, base_prefix)
-    log.info("building on snapshot %s (%s)", base_prefix, base_date)
+    if truncate:
+        snap = _truncated(snap, as_of)
+        warnings.append(
+            f"diagnostic: built from a later snapshot truncated to {as_of}; "
+            "holdings comparison unavailable"
+        )
+    log.info("building on snapshot %s (%s)%s", base_prefix, base_date, " truncated" * truncate)
 
     # 3. history
     archive = _Prefetched(deps.archive, as_of, raw)
@@ -384,14 +411,26 @@ def _run(
     # 8. persist: snapshot, report, email, then the pointer switch
     prefix = snapshot_prefix(as_of, run_id)
     write_snapshot(store, prefix, Snapshot(history, adjustments, index_history, new_state))
-    store.write_bytes(f"reports/{as_of.isoformat()}.html", html.encode("utf-8"), "text/html")
     _deliver(deps, as_of, subject, html, text_body, opts.resend)
-    write_calendar(store, cal)
     if not publish_pointer(store, Pointer(as_of, prefix, base_date, base_prefix), etag):
         log.error("concurrent update of current.json: snapshot %s not published", prefix)
         return 1
+    store.write_bytes(f"reports/{as_of.isoformat()}.html", html.encode("utf-8"), "text/html")
+    write_calendar(store, cal)
     log.info("published %s; subject: %s", prefix, subject)
     return 0
+
+
+def _truncated(snap: Snapshot, as_of: date) -> Snapshot:
+    """A later snapshot cut back to ``as_of`` (diagnostics only). Prices stay adjusted for
+    any later corporate action; holding state is dropped (it belongs to a later session)."""
+    cut = pd.Timestamp(as_of)
+    return Snapshot(
+        snap.history[snap.history["date"] <= cut].reset_index(drop=True),
+        [a for a in snap.adjustments if a.ex_date <= as_of],
+        snap.index_history[snap.index_history["date"] <= cut].reset_index(drop=True),
+        None,
+    )
 
 
 def _deliver(deps: Deps, as_of: date, subject: str, html: str, text: str, force: bool) -> None:

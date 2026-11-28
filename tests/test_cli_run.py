@@ -133,3 +133,24 @@ def test_force_unlock_removes_stale_lock(calls, tmp_path):
     assert r.exit_code == 0, r.output
     assert store.read_bytes(f"runs/{d}/lock.json") is None
     assert "removed stale lock" in r.output
+
+
+def test_force_unlock_refused_in_diagnostic_mode(calls, monkeypatch):
+    monkeypatch.setenv("MINT_BUCKET", "b")
+    past = _today() - timedelta(days=3)
+    r = CliRunner().invoke(
+        main, ["run", "--date", past.isoformat(), "--no-email", "--force-unlock"]
+    )
+    assert r.exit_code == 1
+    assert "--force-unlock" in r.output and "--write" in r.output
+    assert calls == []
+
+
+def test_cli_archive_follows_loaded_config(calls, tmp_path):
+    r = CliRunner().invoke(main, ["run", "--local-store", str(tmp_path), "--no-email"])
+    assert r.exit_code == 0, r.output
+    deps = calls[-1][1]
+    from mint.config import load_config
+
+    arch = deps.archive_factory(load_config("run:\n  surveillance_url: https://x.test/a.csv\n"))
+    assert arch._surveillance_url == "https://x.test/a.csv"

@@ -8,6 +8,9 @@ Store layout::
     snapshots/{date}/{run_id}/   history.parquet, adjustments.parquet,
                                  index_history.parquet, holding_state.json
     current.json                 {"date", "prefix", "previous_date", "previous_prefix"}
+                                 (previous_* is the snapshot the run built on; right after a
+                                 backfill-only bootstrap for the same date, previous_date may
+                                 equal date, with previous_prefix the backfill snapshot)
     ref/calendar.json            Calendar.to_json()
 """
 
@@ -71,6 +74,18 @@ def acquire_lock(store: Store, as_of: date, run_id: str, now: datetime | None = 
     at = (now or datetime.now().astimezone()).isoformat()
     body = json.dumps({"run_id": run_id, "at": at}).encode()
     return store.create_if_absent(lock_key(as_of), body, JSON)
+
+
+def read_lock(store: Store, as_of: date) -> dict | None:
+    """The lock holder's ``{"run_id", "at"}``, or None (unreadable content counts as {})."""
+    data = store.read_bytes(lock_key(as_of))
+    if data is None:
+        return None
+    try:
+        raw = json.loads(data)
+    except ValueError:
+        return {}
+    return raw if isinstance(raw, dict) else {}
 
 
 def release_lock(store: Store, as_of: date) -> None:
@@ -147,6 +162,25 @@ def base_session(pointer: Pointer | None, as_of: date) -> tuple[date, str] | Non
         f"current snapshot ({pointer.date}) is newer than the run date {as_of}; "
         "refusing to roll state back"
     )
+
+
+def diagnostic_base(pointer: Pointer | None, as_of: date) -> tuple[date, str, bool] | None:
+    """Base for a read-only diagnostic run: (date, prefix, truncate).
+
+    Unlike ``base_session`` a pointer newer than ``as_of`` is allowed: its previous snapshot
+    is used when that is older than ``as_of``; otherwise the current snapshot is used and
+    ``truncate`` is True (the caller cuts it back to ``as_of`` and drops holding state).
+    """
+    if pointer is None:
+        return None
+    if pointer.date > as_of:
+        prev_d, prev_p = pointer.previous_date, pointer.previous_prefix
+        if prev_d is not None and prev_p is not None and prev_d < as_of:
+            return prev_d, prev_p, False
+        return pointer.date, pointer.prefix, True
+    base = base_session(pointer, as_of)
+    assert base is not None
+    return base[0], base[1], False
 
 
 def base_snapshot(pointer: Pointer | None, as_of: date) -> str | None:

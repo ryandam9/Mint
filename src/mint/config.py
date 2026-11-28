@@ -154,7 +154,26 @@ def _build(raw: dict[str, Any]) -> Config:
         kwargs[name] = cls(**fields)
     for name in _DATE_LISTS:
         kwargs[name] = frozenset(_to_date(v) for v in (raw[name] or []))
+    run = kwargs["run"]
+    if _hhmm(run.poll_until_ist, "run.poll_until_ist") >= _hhmm(
+        run.hard_deadline_ist, "run.hard_deadline_ist"
+    ):
+        raise ValueError(
+            f"run.poll_until_ist ({run.poll_until_ist}) must be earlier than "
+            f"run.hard_deadline_ist ({run.hard_deadline_ist})"
+        )
     return Config(**kwargs)
+
+
+def _hhmm(v: Any, key: str) -> tuple[int, int]:
+    try:
+        h, m = str(v).split(":")
+        hh, mm = int(h), int(m)
+    except ValueError:
+        raise ValueError(f"{key} must be HH:MM, got {v!r}") from None
+    if not (0 <= hh < 24 and 0 <= mm < 60):
+        raise ValueError(f"{key} must be HH:MM, got {v!r}")
+    return hh, mm
 
 
 def _defaults_text() -> str:

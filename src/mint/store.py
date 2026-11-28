@@ -17,8 +17,10 @@ from pathlib import Path
 from typing import Protocol
 
 import boto3
+from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 
+S3_CLIENT_CONFIG = BotoConfig(connect_timeout=30, read_timeout=30, retries={"max_attempts": 2})
 _PRECONDITION_CODES = ("PreconditionFailed", "ConditionalRequestConflict", "412", "409")
 
 
@@ -124,7 +126,7 @@ class LocalStore:
 class S3Store:
     def __init__(self, bucket: str, client=None) -> None:
         self._bucket = bucket
-        self._client = client or boto3.client("s3")
+        self._client = client or boto3.client("s3", config=S3_CLIENT_CONFIG)
 
     def _get(self, key: str):
         try:

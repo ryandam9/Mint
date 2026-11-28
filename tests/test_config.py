@@ -59,3 +59,9 @@ def test_history_section_defaults_and_override():
     assert (h.min_factor_dev, h.share_count_tolerance) == (0.02, 0.01)
     assert (h.max_other_adjust_fraction, h.index_max_stale_sessions) == (0.05, 2)
     assert load_config("history:\n  min_factor_dev: 0.03\n").history.min_factor_dev == 0.03
+
+
+def test_poll_until_must_precede_hard_deadline():
+    with pytest.raises(ValueError, match="poll_until_ist.*hard_deadline_ist"):
+        load_config("run:\n  poll_until_ist: '23:30'\n  hard_deadline_ist: '23:00'\n")
+    assert load_config("run:\n  poll_until_ist: '21:00'\n").run.poll_until_ist == "21:00"

@@ -194,7 +194,7 @@ def test_concurrent_start_second_exits(env):
 
 
 class CrashAfterSnapshot:
-    """Store wrapper that fails on the first write after the snapshot (the report)."""
+    """Store wrapper that fails on the first write after the snapshot (the email record)."""
 
     def __init__(self, inner):
         self._inner = inner
@@ -203,7 +203,7 @@ class CrashAfterSnapshot:
         return getattr(self._inner, name)
 
     def write_bytes(self, key, data, content_type="application/octet-stream"):
-        if key.startswith("reports/"):
+        if key.endswith("/email.json"):
             raise OSError("disk full")
         return self._inner.write_bytes(key, data, content_type)
 
@@ -516,6 +516,9 @@ def test_concurrent_pointer_update_returns_1(env, monkeypatch):
     monkeypatch.setattr(pipeline, "publish_pointer", racing)
     assert env.run(D1) == 1
     assert read_pointer(env.store)[0].prefix == "x/"
+    # report archive and calendar are only written once the pointer switch succeeded
+    assert env.store.read_bytes(f"reports/{D1}.html") is None
+    assert env.store.read_bytes("ref/calendar.json") is None
 
 
 def test_run_on_backfill_end_date(env, results):
@@ -569,3 +572,73 @@ def test_holiday_with_github_config_writes_nothing(env):
     assert env.run(D1, github=gh, local_inputs=None) == 0
     assert sorted(p.relative_to(env.root) for p in env.root.rglob("*")) == before
     assert env.archive.calls == []
+
+
+def test_lock_held_logs_holder(env, caplog):
+    assert acquire_lock(env.store, D1, "run-xyz", at_ist(D1, 18))
+    with caplog.at_level("INFO", logger="mint.pipeline"):
+        assert env.run(D1) == 0
+    msg = caplog.text
+    assert "run-xyz" in msg and at_ist(D1, 18).isoformat() in msg and "--force-unlock" in msg
+
+
+def test_archive_built_from_loaded_config(env):
+    (env.inputs / "config.yaml").write_text(
+        "run:\n  surveillance_url: https://example.test/asm.csv\n  http_timeout_s: 12\n"
+    )
+    seen = []
+
+    def factory(cfg):
+        seen.append(cfg)
+        return env.archive
+
+    assert env.run(D1, archive=None, archive_factory=factory) == 0
+    assert seen[-1].run.surveillance_url == "https://example.test/asm.csv"
+    assert seen[-1].run.http_timeout_s == 12
+
+
+def _publish_three(env):
+    assert env.run(D1) == 0
+    assert env.run(D2) == 0
+    assert env.run(D3) == 0
+    p, _ = read_pointer(env.store)
+    assert (p.date, p.previous_date) == (D3, D2)
+
+
+def _tree(root):
+    return {p.relative_to(root): p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()}
+
+
+def test_diagnostic_past_date_behind_pointer(env, results):
+    _publish_three(env)
+    before = _tree(env.root)
+    clock = Clock(at_ist(D3, 22))
+    assert env.run(D1, opts=RunOptions(diagnostic=True), clock=clock) == 0
+    after = _tree(env.root)
+    new = set(after) - set(before)
+    assert len(new) == 1 and str(next(iter(new))).startswith(f"diagnostics/{D1}-")
+    assert {k: after[k] for k in before} == before
+    r = results[-1]
+    assert r.as_of == D1
+    assert (
+        f"diagnostic: built from a later snapshot truncated to {D1}; "
+        "holdings comparison unavailable"
+    ) in r.warnings
+    assert all(h.previous_verdict is None for h in r.holdings)
+    assert r.market.nifty_close == pytest.approx(MARKET.nifty[D1])
+
+
+def test_diagnostic_uses_previous_snapshot_when_older(env, results):
+    assert env.run(D1) == 0
+    assert env.run(D3) == 0  # D2 filled inside; pointer D3, previous D1
+    clock = Clock(at_ist(D3, 22))
+    assert env.run(D2, opts=RunOptions(diagnostic=True), clock=clock) == 0
+    r = results[-1]
+    assert not any("truncated" in w for w in r.warnings)
+    assert any(h.previous_verdict for h in r.holdings)  # compared with D1's state
+
+
+def test_production_run_behind_pointer_still_errors(env):
+    _publish_three(env)
+    assert env.run(D1) == 1
+    assert read_pointer(env.store)[0].date == D3
