@@ -58,3 +58,36 @@ class HoldingVerdict:
     quantity: int
     avg_price: float
     previous_verdict: str | None
+
+
+@dataclass(frozen=True)
+class BuyIdea:
+    symbol: str
+    score: float
+    close: float
+    entry_low: float
+    entry_high: float
+    stop: float
+    target: float
+    reasons: list[str]
+    industry: str
+
+
+@dataclass(frozen=True)
+class UnusualActivity:
+    symbol: str
+    volume_multiple: float
+    deliv_pct: float
+    pct_change: float
+    industry: str
+
+
+@dataclass(frozen=True)
+class MarketOverview:
+    as_of: date
+    nifty_close: float | None
+    nifty_pct: float | None
+    advances: int
+    declines: int
+    strong_industries: list[str]
+    weak_industries: list[str]
