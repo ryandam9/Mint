@@ -46,6 +46,7 @@ from mint.nse import (
 )
 from mint.report import render
 from mint.runs import (
+    KEEP_SNAPSHOT_DATES,
     EmailRecord,
     Pointer,
     Snapshot,
@@ -88,7 +89,6 @@ SURVEILLANCE_CACHE_DATE = "ref/surveillance.json"  # {"source_date": "YYYY-MM-DD
 CONFIG_FILE = "config.yaml"
 DIAGNOSTIC_PREFIX = "[DIAGNOSTIC] "
 MAX_ISSUE_SYMBOLS = 5
-KEEP_SNAPSHOT_DATES = 10  # snapshot dates kept by pruning (plus current and previous)
 
 
 @dataclass
