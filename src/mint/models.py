@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from typing import Literal
 
@@ -15,6 +15,9 @@ class Lot:
     quantity: int
     stop_loss: float | None
     notes: str
+    # Raw values as typed by the owner (before split adjustment); None means unadjusted.
+    raw_price: float | None = field(default=None, compare=False)
+    raw_quantity: int | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -25,7 +28,8 @@ class Position:
     first_buy_date: date
     stop_loss: float | None
     notes: str
-    lots_key: frozenset[tuple[date, float, int]]
+    # (buy_date, raw buy price) -> summed raw quantity; unchanged by split adjustment.
+    lot_identities: dict[tuple[date, float], int] = field(hash=False)
     latest_buy_date: date
 
 

@@ -136,6 +136,8 @@ def adjust_lots(
                 max(1, round(lt.quantity / factor)),
                 None if lt.stop_loss is None else round(lt.stop_loss * factor, 4),
                 lt.notes,
+                lt.raw_price if lt.raw_price is not None else lt.buy_price,
+                lt.raw_quantity if lt.raw_quantity is not None else lt.quantity,
             )
         )
     return out, check
@@ -147,6 +149,11 @@ def aggregate(lots: list[Lot]) -> list[Position]:
         by_symbol.setdefault(lt.symbol, []).append(lt)
     positions: list[Position] = []
     for symbol, group in by_symbol.items():
+        identities: dict[tuple[date, float], int] = {}
+        for lt in group:
+            rp = lt.raw_price if lt.raw_price is not None else lt.buy_price
+            rq = lt.raw_quantity if lt.raw_quantity is not None else lt.quantity
+            identities[(lt.buy_date, rp)] = identities.get((lt.buy_date, rp), 0) + rq
         qty = sum(lt.quantity for lt in group)
         avg = sum(lt.buy_price * lt.quantity for lt in group) / qty
         stops = [lt.stop_loss for lt in group if lt.stop_loss is not None]
@@ -159,7 +166,7 @@ def aggregate(lots: list[Lot]) -> list[Position]:
                 first_buy_date=min(lt.buy_date for lt in group),
                 stop_loss=max(stops) if stops else None,
                 notes=notes,
-                lots_key=frozenset((lt.buy_date, lt.buy_price, lt.quantity) for lt in group),
+                lot_identities=identities,
                 latest_buy_date=max(lt.buy_date for lt in group),
             )
         )

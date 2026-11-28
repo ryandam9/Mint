@@ -94,7 +94,7 @@ def test_aggregate_two_lots():
     assert (p.quantity, p.avg_price, p.first_buy_date) == (40, 175.0, date(2026, 9, 1))
     assert p.latest_buy_date == date(2026, 10, 5)
     assert p.stop_loss is None and p.notes == "a; b"
-    assert p.lots_key == frozenset({(date(2026, 10, 5), 100.0, 10), (date(2026, 9, 1), 200.0, 30)})
+    assert p.lot_identities == {(date(2026, 10, 5), 100.0): 10, (date(2026, 9, 1), 200.0): 30}
 
 
 def _gh(handler):

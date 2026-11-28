@@ -8,6 +8,7 @@ from datetime import date
 import pandas as pd
 
 from mint.config import HoldingsConfig
+from mint.history import Adjustment
 from mint.indicators import atr
 from mint.models import HoldingVerdict, Position, Signal
 from mint.state import HoldingState, StopState
@@ -36,12 +37,36 @@ def decide(signals: list[Signal]) -> str:
     return "HOLD"
 
 
+def _added(pos: Position, prev: StopState) -> list[date]:
+    """Buy dates of raw lot identities that are new or whose raw quantity increased."""
+    return [
+        d
+        for (d, price), q in pos.lot_identities.items()
+        if q > prev.lot_identities.get((d, price), 0)
+    ]
+
+
 def _anchor(pos: Position, prev: StopState | None) -> date:
     if prev is None:
         return pos.first_buy_date
-    if not pos.lots_key <= prev.lots_key:  # a lot was added
-        return pos.latest_buy_date
-    return prev.anchor_date
+    added = _added(pos, prev)
+    return max(added) if added else prev.anchor_date
+
+
+def carry_state(
+    prev: StopState, symbol: str, adjustments: list[Adjustment], as_of: date
+) -> StopState:
+    """Rescale the persisted computed stop for share-count changes since ``prev.as_of``."""
+    factor = 1.0
+    for a in adjustments:
+        if (
+            a.symbol == symbol
+            and a.kind == "share_count"
+            and a.factor > 0
+            and prev.as_of < a.ex_date <= as_of
+        ):
+            factor *= a.factor
+    return StopState(prev.computed_stop * factor, prev.anchor_date, prev.lot_identities, as_of)
 
 
 def compute_stop(
@@ -75,19 +100,29 @@ def compute_stop(
     return initial
 
 
-def ratchet_stop(pos: Position, computed: float, prev: StopState | None) -> StopState:
-    anchor = _anchor(pos, prev)
-    if pos.stop_loss is not None:
-        return StopState(pos.stop_loss, anchor, pos.lots_key)
-    if prev is None or anchor != prev.anchor_date:
-        return StopState(computed, anchor, pos.lots_key)
-    return StopState(max(prev.stop, computed), prev.anchor_date, pos.lots_key)
+def ratchet_stop(
+    pos: Position, computed: float, prev: StopState | None, as_of: date | None = None
+) -> StopState:
+    """Ratchet only the computed stop; the owner's stop is applied separately each day.
+
+    A new/larger raw lot resets (fresh computed stop, anchor = newest added buy date);
+    removed or reduced lots keep the previous stop and anchor.
+    """
+    as_of = as_of or (prev.as_of if prev else pos.latest_buy_date)
+    if prev is None or _added(pos, prev):
+        return StopState(computed, _anchor(pos, prev), dict(pos.lot_identities), as_of)
+    return StopState(
+        max(prev.computed_stop, computed), prev.anchor_date, dict(pos.lot_identities), as_of
+    )
+
+
+def used_stop(pos: Position, state: StopState) -> float:
+    return pos.stop_loss if pos.stop_loss is not None else state.computed_stop
 
 
 def holding_signals(
     pos: Position,
     f: pd.Series,
-    sym_history: pd.DataFrame,
     nifty_ret_1m: float | None,
     industry_ret_1m: float | None,
     cfg: HoldingsConfig,
@@ -160,7 +195,7 @@ def holding_signals(
     if (
         benches
         and not _nan(ret)
-        and all((b - ret) * 100 >= cfg.weak_vs_market_pts for b in benches)
+        and all((b - ret) * 100 >= cfg.weak_vs_market_pts - 1e-9 for b in benches)
     ):
         worst = min(benches)
         out.append(
@@ -203,7 +238,9 @@ def evaluate_holdings(
     previous: HoldingState | None,
     check_symbols: set[str],
     as_of: date,
+    adjustments: list[Adjustment] | None = None,
 ) -> tuple[list[HoldingVerdict], HoldingState]:
+    adjustments = adjustments or []
     prev_verdicts = previous.verdicts if previous else {}
     prev_stops = previous.stops if previous else {}
     verdicts: list[HoldingVerdict] = []
@@ -224,7 +261,7 @@ def evaluate_holdings(
                     [Signal("no_data", "warning", NO_DATA_REASON)],
                     None,
                     None,
-                    prev_stop.stop if prev_stop else None,
+                    used_stop(pos, prev_stop) if prev_stop else pos.stop_loss,
                     pos.quantity,
                     pos.avg_price,
                     prev_v,
@@ -237,16 +274,19 @@ def evaluate_holdings(
         sym_hist = hist_by_sym.get(sym, history.iloc[0:0])
         is_check = sym in check_symbols
 
-        if is_check and prev_stop is not None and pos.stop_loss is None:
-            state = prev_stop  # prices are suspect: do not ratchet today
+        carried = carry_state(prev_stop, sym, adjustments, as_of) if prev_stop else None
+        if is_check and carried is not None:
+            state = carried  # prices are suspect: do not ratchet today
+            new_stops[sym] = state
         else:
-            anchor = _anchor(pos, prev_stop)
-            computed = compute_stop(pos, sym_hist, f["atr14"], cfg, anchor)
-            state = ratchet_stop(pos, computed, prev_stop)
-        new_stops[sym] = state
+            computed = compute_stop(pos, sym_hist, f["atr14"], cfg, _anchor(pos, carried))
+            state = ratchet_stop(pos, computed, carried, as_of)
+            if not is_check:  # a CHECK session with no history persists nothing
+                new_stops[sym] = state
+        stop = used_stop(pos, state)
 
         signals = holding_signals(
-            pos, f, sym_hist, nifty_ret_1m, industry_ret_1m.get(f["industry"]), cfg, state.stop
+            pos, f, nifty_ret_1m, industry_ret_1m.get(f["industry"]), cfg, stop
         )
         if is_check:
             signals = [s for s in signals if s.name not in _STOP_SIGNALS]
@@ -261,7 +301,7 @@ def evaluate_holdings(
                 signals,
                 close,
                 (close / pos.avg_price - 1) * 100,
-                state.stop,
+                stop,
                 pos.quantity,
                 pos.avg_price,
                 prev_v,

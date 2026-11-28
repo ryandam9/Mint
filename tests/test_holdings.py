@@ -5,12 +5,14 @@ import pandas as pd
 import pytest
 
 from mint.config import HoldingsConfig
+from mint.history import Adjustment
 from mint.holdings import (
     compute_stop,
     decide,
     evaluate_holdings,
     holding_signals,
     ratchet_stop,
+    used_stop,
 )
 from mint.models import Position, Signal
 from mint.state import HoldingState, StopState
@@ -32,9 +34,16 @@ AS_OF = date(2026, 11, 27)
 D0 = date(2026, 9, 1)
 
 
+def idents(*lots):
+    out = {}
+    for d, price, q in lots:
+        out[(d, price)] = out.get((d, price), 0) + q
+    return out
+
+
 def pos(symbol="INFY", avg=450.0, first=D0, latest=None, stop=None, qty=10, lots=None):
     latest = latest or first
-    lots = lots if lots is not None else frozenset({(first, avg, qty)})
+    lots = lots if lots is not None else idents((first, avg, qty))
     return Position(symbol, qty, avg, first, stop, "", lots, latest)
 
 
@@ -70,7 +79,7 @@ def flat_hist(symbol="INFY", start=D0, n=30, close=500.0, spread=10.0):
 def sigs(pos_, f, h=None, nifty=0.02, ind=0.02, stop=400.0):
     if h is None:
         h = flat_hist()
-    return holding_signals(pos_, f, h, nifty, ind, CFG, stop)
+    return holding_signals(pos_, f, nifty, ind, CFG, stop)
 
 
 def names(s):
@@ -163,55 +172,125 @@ def test_initial_stop_dominates_when_price_fell():
     dates = pd.bdate_range(start=pd.Timestamp(D0), periods=5)
     h = hist("INFY", [(d, 105.0, 95.0, 100.0) for d in dates])
     stop = compute_stop(pos(avg=100.0), h, 1.0, CFG, D0)
-    # initial = 100 - 2*ATR(anchor); ATR(anchor) ~10 (first bar H-L) ; trailing = 100-2.5
+    # anchor is the first bar: initial = 100 - 2*10 = 80; trailing = 100 - 2.5*1 = 97.5
     assert stop == pytest.approx(97.5)
 
 
 def test_stop_never_moves_down_when_atr_rises():
     p = pos(avg=450.0)
-    prev = StopState(475.0, D0, p.lots_key)
+    prev = StopState(475.0, D0, p.lot_identities, AS_OF)
     dates = pd.bdate_range(start=pd.Timestamp(D0), periods=5)
     h = hist("INFY", [(d, 505.0, 495.0, 500.0) for d in dates])
     computed = compute_stop(p, h, 20.0, CFG, D0)
     assert computed == pytest.approx(450.0)  # 500 - 2.5*20
     st = ratchet_stop(p, computed, prev)
-    assert st.stop == 475.0 and st.anchor_date == D0
+    assert st.computed_stop == 475.0 and st.anchor_date == D0
 
 
 def test_new_lot_resets_anchor():
     old = (D0, 450.0, 10)
     new = (date(2026, 11, 20), 520.0, 10)
-    p = pos(avg=485.0, first=D0, latest=new[0], lots=frozenset({old, new}))
-    prev = StopState(575.0, D0, frozenset({old}))
+    p = pos(avg=485.0, first=D0, latest=new[0], lots=idents(old, new))
+    prev = StopState(575.0, D0, idents(old), AS_OF)
     rows = [(date(2026, 10, 9), 605.0, 595.0, 600.0), (date(2026, 10, 10), 605.0, 595.0, 600.0)]
     rows += [(date(2026, 11, 20), 525.0, 515.0, 520.0), (date(2026, 11, 23), 535.0, 525.0, 530.0)]
     h = hist("INFY", rows)
-    st_anchor = new[0]
-    computed = compute_stop(p, h, 10.0, CFG, st_anchor)
+    computed = compute_stop(p, h, 10.0, CFG, new[0])
     assert computed == pytest.approx(505.0)
     st = ratchet_stop(p, computed, prev)
-    assert st.stop == pytest.approx(505.0)
+    assert st.computed_stop == pytest.approx(505.0)
     assert st.anchor_date == new[0]
-    assert st.lots_key == p.lots_key
+    assert st.lot_identities == p.lot_identities
 
 
 def test_selling_lot_keeps_stop():
     a = (D0, 450.0, 10)
     b = (date(2026, 10, 1), 480.0, 10)
-    p = pos(avg=450.0, lots=frozenset({a}))
-    prev = StopState(475.0, D0, frozenset({a, b}))
+    p = pos(avg=450.0, lots=idents(a))
+    prev = StopState(475.0, D0, idents(a, b), AS_OF)
     st = ratchet_stop(p, 460.0, prev)
-    assert st.stop == 475.0 and st.anchor_date == D0 and st.lots_key == p.lots_key
+    assert st.computed_stop == 475.0 and st.anchor_date == D0
+    assert st.lot_identities == p.lot_identities
 
 
-def test_ratchet_no_prev_and_owner_stop():
+def test_ratchet_ignores_owner_stop_and_used_stop_prefers_it():
     p = pos(avg=450.0)
     st = ratchet_stop(p, 430.0, None)
-    assert st.stop == 430.0 and st.anchor_date == D0
+    assert st.computed_stop == 430.0 and st.anchor_date == D0
     po = pos(avg=450.0, stop=440.0)
-    prev = StopState(475.0, D0, po.lots_key)
-    assert ratchet_stop(po, 430.0, prev).stop == 440.0
-    assert ratchet_stop(po, 430.0, None).stop == 440.0
+    prev = StopState(475.0, D0, po.lot_identities, AS_OF)
+    assert ratchet_stop(po, 430.0, prev).computed_stop == 475.0
+    assert used_stop(po, st) == 440.0 and used_stop(p, st) == 430.0
+
+
+def test_split_on_as_of_rescales_prev_stop_not_exit():
+    p = pos(avg=500.0, qty=20, lots=idents((D0, 1000.0, 10)))  # raw identity unchanged
+    prev = HoldingState(
+        date(2026, 11, 26),
+        {},
+        {"INFY": StopState(1000.0, D0, p.lot_identities, date(2026, 11, 26))},
+    )
+    adj = [Adjustment("INFY", AS_OF, 0.5, "share_count")]
+    feats = pd.DataFrame([feat(close=520.0, ema20=515.0, ema50=505.0)], index=["INFY"])
+    v, st = evaluate_holdings(
+        [p], feats, flat_hist(close=520.0), 0.02, {"IT": 0.02}, CFG, prev, set(), AS_OF, adj
+    )
+    assert v[0].verdict != "EXIT"
+    assert st.stops["INFY"].computed_stop == pytest.approx(500.0)
+    assert v[0].stop == pytest.approx(500.0)
+
+
+def test_reduced_lot_keeps_stop_and_anchor():
+    a = (D0, 450.0, 50)
+    b = (date(2026, 10, 1), 480.0, 10)
+    p = pos(avg=461.25, latest=b[0], qty=40, lots=idents((D0, 450.0, 30), b))
+    prev = HoldingState(AS_OF, {}, {"INFY": StopState(675.0, D0, idents(a, b), AS_OF)})
+    h = hist(
+        "INFY",
+        [
+            (date(2026, 9, 1), 455, 445, 450),
+            (date(2026, 9, 15), 705, 695, 700),
+            (date(2026, 10, 1), 485, 475, 480),
+            (date(2026, 11, 26), 505, 495, 500),
+        ],
+    )
+    _, st = _run(p, feat(close=500.0, atr14=10.0), h, prev)
+    assert st.stops["INFY"].computed_stop == 675.0
+    assert st.stops["INFY"].anchor_date == D0
+
+
+def test_lot_added_on_prev_anchor_date_resets():
+    a = (D0, 450.0, 10)
+    extra = (D0, 460.0, 5)
+    p = pos(avg=453.33, qty=15, lots=idents(a, extra))
+    prev = StopState(700.0, D0, idents(a), AS_OF)
+    st = ratchet_stop(p, 430.0, prev)
+    assert st.computed_stop == 430.0 and st.anchor_date == D0
+
+
+def test_duplicate_identical_lot_is_added():
+    a = (D0, 450.0, 10)
+    p = pos(avg=450.0, qty=20, lots=idents(a, a))
+    prev = StopState(700.0, D0, idents(a), AS_OF)
+    assert ratchet_stop(p, 430.0, prev).computed_stop == 430.0
+
+
+def test_owner_stop_removed_falls_back_to_computed():
+    p = pos(avg=450.0)  # no owner stop now
+    # last run the owner stop (495) was in use, but only computed (430) was persisted
+    prev = HoldingState(AS_OF, {}, {"INFY": StopState(430.0, D0, p.lot_identities, AS_OF)})
+    v, st = _run(p, feat(close=494.0, ema20=490.0, ema50=480.0), flat_hist(close=494.0), prev)
+    assert v[0].stop < 494.0 and v[0].verdict != "EXIT"
+    po = pos(avg=450.0, stop=495.0)
+    v2, st2 = _run(po, feat(close=494.0, ema20=490.0, ema50=480.0), flat_hist(close=494.0), prev)
+    assert v2[0].verdict == "EXIT" and v2[0].stop == 495.0
+    assert st2.stops["INFY"].computed_stop < 495.0
+
+
+def test_check_without_prev_persists_no_stop():
+    p = pos(avg=450.0)
+    v, st = _run(p, feat(), flat_hist(), None, check={"INFY"})
+    assert v[0].verdict == "CHECK" and "INFY" not in st.stops
 
 
 def test_short_history_fallback_stop():
@@ -224,7 +303,7 @@ def test_short_history_fallback_stop():
     )
     assert v[0].stop == pytest.approx(92.0)
     assert v[0].verdict == "HOLD"
-    assert state.stops["INFY"].stop == pytest.approx(92.0)
+    assert state.stops["INFY"].computed_stop == pytest.approx(92.0)
 
 
 def _run(p, f, h, prev=None, check=frozenset(), nifty=0.02, ind=None):
@@ -237,14 +316,14 @@ def _run(p, f, h, prev=None, check=frozenset(), nifty=0.02, ind=None):
 def test_check_verdict_suppresses_stop():
     p = pos(avg=500.0)
     f = feat(close=395.0, ema20=410.0, ema50=420.0)
-    prev = HoldingState(AS_OF, {}, {"INFY": StopState(400.0, D0, p.lots_key)})
+    prev = HoldingState(AS_OF, {}, {"INFY": StopState(400.0, D0, p.lot_identities, AS_OF)})
     v, state = _run(p, f, flat_hist(), prev, check={"INFY"})
     assert v[0].verdict == "CHECK"
     assert "stop" not in names(v[0].signals) and "max_loss" not in names(v[0].signals)
     assert "trend_break" in names(v[0].signals)
     assert any("verify your lot" in s.reason for s in v[0].signals)
     assert state.verdicts["INFY"] == "CHECK"
-    assert state.stops["INFY"].stop == 400.0
+    assert state.stops["INFY"].computed_stop == 400.0
 
 
 def test_evaluate_exit_and_pnl():
@@ -259,14 +338,14 @@ def test_evaluate_exit_and_pnl():
 
 def test_missing_today_is_no_data():
     p = pos()
-    prev = HoldingState(AS_OF, {}, {"INFY": StopState(400.0, D0, p.lots_key)})
+    prev = HoldingState(AS_OF, {}, {"INFY": StopState(400.0, D0, p.lot_identities, AS_OF)})
     v, state = evaluate_holdings(
         [p], pd.DataFrame(columns=list(feat().index)), flat_hist(), 0.0, {}, CFG, prev, set(), AS_OF
     )
     assert v[0].verdict == "NO DATA"
     assert v[0].signals[0].reason == "no price today — check the symbol"
     assert v[0].close is None and v[0].pnl_pct is None
-    assert state.stops["INFY"].stop == 400.0
+    assert state.stops["INFY"].computed_stop == 400.0
 
 
 def test_previous_verdict_carried():
@@ -281,12 +360,12 @@ def test_previous_verdict_carried():
 def test_evaluate_uses_new_anchor_when_lot_added():
     old = (D0, 450.0, 10)
     new = (date(2026, 11, 20), 520.0, 10)
-    p = pos(avg=485.0, first=D0, latest=new[0], lots=frozenset({old, new}))
-    prev = HoldingState(AS_OF, {}, {"INFY": StopState(575.0, D0, frozenset({old}))})
+    p = pos(avg=485.0, first=D0, latest=new[0], lots=idents(old, new))
+    prev = HoldingState(AS_OF, {}, {"INFY": StopState(575.0, D0, idents(old), AS_OF)})
     rows = [(date(2026, 10, 10), 605.0, 595.0, 600.0)]
     rows += [(date(2026, 11, 20), 515.0, 505.0, 510.0), (date(2026, 11, 23), 535.0, 525.0, 530.0)]
     f = feat(close=530.0, atr14=10.0, ema20=520.0, ema50=500.0)
     v, state = _run(p, f, hist("INFY", rows), prev)
     assert state.stops["INFY"].anchor_date == new[0]
-    assert state.stops["INFY"].stop == pytest.approx(505.0)
+    assert state.stops["INFY"].computed_stop == pytest.approx(505.0)
     assert v[0].verdict == "HOLD"

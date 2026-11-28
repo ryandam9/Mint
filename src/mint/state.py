@@ -9,9 +9,10 @@ from datetime import date
 
 @dataclass(frozen=True)
 class StopState:
-    stop: float
+    computed_stop: float  # ratcheted computed stop only; never the owner's stop
     anchor_date: date
-    lots_key: frozenset[tuple[date, float, int]]
+    lot_identities: dict[tuple[date, float], int]  # raw (buy_date, buy_price) -> raw quantity
+    as_of: date
 
 
 @dataclass(frozen=True)
@@ -23,9 +24,12 @@ class HoldingState:
     def to_json(self) -> str:
         stops = {
             sym: {
-                "stop": st.stop,
+                "computed_stop": st.computed_stop,
                 "anchor_date": st.anchor_date.isoformat(),
-                "lots_key": [[d.isoformat(), p, q] for d, p, q in sorted(st.lots_key)],
+                "as_of": st.as_of.isoformat(),
+                "lot_identities": [
+                    [d.isoformat(), p, q] for (d, p), q in sorted(st.lot_identities.items())
+                ],
             }
             for sym, st in sorted(self.stops.items())
         }
@@ -41,11 +45,12 @@ class HoldingState:
         raw = json.loads(text)
         stops = {
             sym: StopState(
-                stop=float(s["stop"]),
+                computed_stop=float(s["computed_stop"]),
                 anchor_date=date.fromisoformat(s["anchor_date"]),
-                lots_key=frozenset(
-                    (date.fromisoformat(d), float(p), int(q)) for d, p, q in s["lots_key"]
-                ),
+                lot_identities={
+                    (date.fromisoformat(d), float(p)): int(q) for d, p, q in s["lot_identities"]
+                },
+                as_of=date.fromisoformat(s["as_of"]),
             )
             for sym, s in raw["stops"].items()
         }
