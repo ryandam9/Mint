@@ -65,8 +65,11 @@ ECR repository, ECS cluster, VPC, S3 bucket, SES identity, alarms and
 Terraform. Nothing is shared with `stocks-public`; code and Terraform patterns
 may be copied from it, never referenced.
 
-- **Schedule:** EventBridge Scheduler, `cron(0 19 ? * MON-FRI *)` in timezone
-  `Asia/Kolkata` (Scheduler accepts IANA zones).
+- **Schedule:** EventBridge Scheduler, `cron(0 19 * * ? *)` — **every day** —
+  in timezone `Asia/Kolkata`. The task itself decides whether today is an NSE
+  session and exits in seconds when it is not. Running daily (not Mon–Fri)
+  covers special sessions such as Saturday sessions and Muhurat trading; the
+  extra weekend launches cost almost nothing.
 - **Network:** dedicated VPC, public subnets, task gets a public IP,
   egress-only security group (HTTPS out, no ingress). **No NAT Gateway**
   (~$40+/month — explicitly ruled out on cost). S3 via a free gateway endpoint.
@@ -81,10 +84,21 @@ may be copied from it, never referenced.
   Secrets Manager — use SSM Parameter Store SecureString, which is free).
 - Must also run locally (`docker run` or plain Python) for debugging.
 
+**Exchange calendar:** a session is a weekday that is not in `holidays`, or
+any date in `extra_sessions` (both lists in `config.yaml`, owner-maintained
+from NSE circulars). The same calendar drives the daily run, backfill and the
+missed-report check. If the calendar has no entries for the current year, the
+run proceeds on weekdays and the report warns that the holiday list needs
+updating.
+
 **Holidays / late data:** if NSE's end-of-day file is not yet published, the
-task polls inside the same run (e.g. every 15 minutes until 21:30 IST). If the
-day is an NSE holiday (per NSE's published holiday list), exit quietly without
-a report. If data is still missing after polling, send a short failure email.
+task polls inside the same run (every 15 minutes until 21:30 IST, which also
+covers a late special-session close). On a non-session day it exits quietly
+without a report. If data is still missing after polling on a session day, the
+task exits with code 2, which raises a failure alert.
+
+**Bounded runtime:** every network call has a timeout (30 s), and a watchdog
+hard-kills the process at 23:00 IST, so no stage can hang indefinitely.
 
 **Daily flow**
 
@@ -103,8 +117,14 @@ a report. If data is still missing after polling, send a short failure email.
 
 ## 5. Owner inputs
 
-The owner edits these by hand. **Proposed home:** the private `Mint` GitHub
-repo, edited from the GitHub website/app (easy from a phone). The task reads
+The owner edits these by hand. **Home:** the `Mint` GitHub repo, edited from
+the GitHub website/app (easy from a phone). **The repo must be private before
+any real holdings are entered** (owner's decision, 2026-11-28: it was public
+at review time, with `claude/clever-keller-9xsxtz` as its default branch). The
+owner switches it to private and sets `master` as the default branch; go-live
+verifies that an unauthenticated request for `holdings.csv` returns 404.
+Committed sample files stay synthetic. The repo and ref the task reads are
+explicit deployment inputs (Terraform variables), not hard-coded. The task reads
 them at run time through the GitHub API using a fine-grained **read-only**
 token stored in SSM Parameter Store — so editing holdings never needs an image
 rebuild, and the task can never write to the repo. If the fetch fails, the run
@@ -122,7 +142,7 @@ uses the last copy it saved to S3 and says so in the report.
 | notes | no | `results play` | passed to Track B as context |
 
 Multiple rows for the same symbol are separate lots, combined into a weighted
-average for analysis. When the owner sells, they delete or reduce the row.
+average for analysis (one position per stock; see §7.4 for stops). When the owner sells, they delete or reduce the row.
 
 **`watchlist.csv`** — owner's focus list: `symbol, notes`. Always gets deep
 research.
@@ -139,9 +159,9 @@ never crash the run.
 |---|---|---|---|
 | EOD prices, volume, **delivery %**, all stocks | NSE CM bhavcopy from NSE archives (full bhavcopy incl. delivery; note NSE moved to the UDiFF format in 2024 — builder to confirm current file names) | yfinance `.NS` for gaps | **Yes** — no report without it |
 | Price history backfill (~400 trading days) | Past bhavcopies, one-time download | yfinance | Yes |
-| Split / bonus adjustment | NSE corporate actions list | yfinance adjusted prices | Yes — indicators must not see fake crashes on split days |
-| Nifty 50 + sector index closes | NSE index close file in archives | yfinance `^NSEI` etc. | Yes (relative strength) |
-| Stock → sector mapping | NSE index constituent lists / equity master | — | Yes, refreshed weekly |
+| Split / bonus adjustment | NSE's own adjusted `PREV_CLOSE` in the bhavcopy (rules in §6.1); BSE corporate actions to confirm where reachable | — | Yes — indicators must not see fake crashes on split days |
+| Nifty 50 index history | NSE index close file in archives (old dates verified available), stored as history | — | No — weak-vs-market check skipped with a warning when missing |
+| Stock → industry mapping | NSE Nifty Total Market list (`ind_niftytotalmarket_list.csv`, ~750 stocks, verified) | last cached copy | No — stocks not on it count as "Other" |
 | ASM / GSM surveillance lists | NSE downloads | previous day's list | No — warn if stale |
 | Corporate announcements, board meetings, results dates | NSE corporate announcements & event calendar | BSE announcements (map via ISIN) | No — warn if unavailable |
 | News | Claude's web search (Track B); Google News RSS per company | — | No |
@@ -162,7 +182,38 @@ the owner's other project: yfinance answers AWS egress ~17× slower than a home
 connection (a full NSE fetch ≈ 30 min on Fargate) — acceptable as a fallback,
 but another reason to prefer the single bhavcopy file.
 Rule: **every source except the bhavcopy is optional**; the report lists any
-source that failed. The builder should verify reachability from Actions early.
+source that failed. Plan 1 has no price fallback: no bhavcopy → exit 2 and an
+alert. The yfinance fallback below arrives in Plan 2.
+
+### 6.1 Split / bonus detection
+NSE sets `PREV_CLOSE` on an ex-date to the *adjusted* previous close; on a
+normal day it equals the prior session's close exactly (verified on
+2026-11-27: 0 of 2,783 EQ symbols differed by more than 2%). Rules:
+- Infer an adjustment **only when the stored history has no missing session**
+  for that symbol's comparison. Missing sessions are filled from NSE's archive
+  first. If they can't be filled, no inference is made, and any mismatch is a
+  data-quality warning.
+- A mismatch whose factor matches a clean share-count ratio (splits 1:2, 1:5,
+  1:10, 2:5; bonuses 1:1, 1:2, 2:1, 3:1, 1:4; consolidations 2:1, 5:1, 10:1,
+  within 1%) is a **confirmed share-count change**. It adjusts the stored
+  history *and* the owner's lots (price, stop, quantity).
+- Any other mismatch (rights issue, special dividend, unknown) adjusts the
+  stored history only, so indicators stay continuous. Affected holdings are
+  marked **"CHECK — price adjusted by NSE, verify your lot"** and cannot be
+  EXIT on stop/loss signals until the next session, when the owner can correct
+  the file.
+- Adjustment records are kept forever (not trimmed with the price window), so
+  lots bought before the window are still adjusted correctly.
+
+### 6.2 What still runs on degraded data
+| Missing | Effect |
+|---|---|
+| Bhavcopy (after polling) | No report; exit 2 → alert. (Plan 2: yfinance fallback without delivery rules) |
+| Delivery % for a stock (e.g. `BE` series) | Accumulation scores 0; Distribution and Unusual-activity checks skipped for it |
+| Today's index file | Nifty line shows "n/a"; weak-vs-market uses index history if the last value is ≤ 2 sessions old, else skipped |
+| Industry list | Last cached copy; with no cache all stocks are "Other" → the industry-relative part of the score is dropped and re-weighted, and weak-vs-market uses Nifty only |
+| ASM/GSM lists | Buy ideas still shown, under a banner: "surveillance lists not checked — verify ASM/GSM before buying" |
+| Owner input files (GitHub down) | Last cached copy; report says so |
 
 **If the bhavcopy itself is blocked from AWS:** first build step is a
 reachability check from a Fargate task. If it fails on a given day, the run falls back
@@ -191,8 +242,10 @@ Expected survivors: roughly 600–900.
 Weighted components (weights are the builder's starting call, tuned via backtest):
 - **Trend:** close above 20/50/200-day EMAs; 50-EMA above 200-EMA.
 - **Momentum:** RSI(14) in a healthy 50–70 band; penalise > 75 (overbought).
-- **Relative strength:** 1-month and 3-month return percentile vs universe and
-  vs the stock's sector index.
+- **Relative strength:** 1-month and 3-month return percentile vs universe,
+  and 1-month return vs the **median of the stock's industry peers** (decided
+  2026-11-28 in place of sector indices: no hand-kept industry→index map; the
+  report and the backtest use the same benchmark).
 - **Breakout:** close above its 20- or 55-day high on volume ≥ 1.5× 20-day avg.
 - **Accumulation:** delivery % above the stock's own 20-day average.
 - **Penalties:** today's gain > 8% (chasing), ATR% extreme, results/board
@@ -212,20 +265,36 @@ Signals, each with a plain reason string:
 
 | Signal | Default rule | Strength |
 |---|---|---|
-| Stop hit | close < owner stop_loss, else < trailing stop = max(initial stop, highest close since buy − 2.5×ATR) | **Exit on its own** |
+| Stop hit | close < stop (see stop rules below) | **Exit on its own** |
 | Max loss | unrealised loss ≥ 8% | strong |
 | Trend break | close below 50-EMA (or below 20-EMA after being above it 10+ days) | strong |
 | Distribution | down day on volume ≥ 1.5× avg with above-normal delivery % | strong |
 | Consecutive falls | ≥ 2 consecutive down closes (owner's own rule) | warning |
-| Weak vs market | 1-month return trails both Nifty and sector by ≥ 5 pts | warning |
+| Weak vs market | 1-month (21-session) return trails both the Nifty 50 and the industry median by ≥ 5 pts | warning |
 | Overextended | RSI > 80 or > 15% above 20-EMA | "consider booking partial profit" |
 | Negative news/event | from Track B | strong |
+
+**Stop rules (owner's decision, 2026-11-28: ratchet, whole position):**
+- One stop per stock (the aggregated position), **it only ever moves up**,
+  persisted between runs.
+- If any lot has an owner `stop_loss`, the **tightest (highest)** owner stop
+  is the position's stop, used as is.
+- Otherwise computed stop = max(initial stop, trailing stop), where initial
+  = average price − 2×ATR at the anchor date, and trailing = highest close
+  since the anchor − 2.5×ATR. The stored stop = max(yesterday's stored stop,
+  today's computed stop).
+- **Anchor** = the earliest buy date. When the owner **adds** a lot, the stop
+  resets and the anchor moves to the new lot's buy date, so an old peak can't
+  trigger an instant exit. Removing or reducing lots (selling) keeps the stop.
+- With no ATR yet (very new listing): stop = average price × (1 − max loss %).
 
 Verdict per holding:
 - **EXIT** — stop hit, or ≥ 2 strong signals
 - **WATCH** — 1 strong signal, or warnings only (e.g. 2 down days)
 - **BOOK PARTIAL** — overextended / target reached
 - **HOLD** — nothing material
+- **NO DATA** — holding has no price today (typo, suspension, symbol change)
+- **CHECK** — unexplained NSE price adjustment (§6.1)
 
 **Anti-flip-flop rule (applies to warnings, never delays a real exit):**
 EXIT is issued the same day whenever its conditions are met (stop hit, or ≥ 2
@@ -321,11 +390,35 @@ BUY IDEAS (next session)
 ```
 
 **Failure alerts** (rare, so kept on a separate path from the daily report):
-- Task exits non-zero → EventBridge rule on ECS task state change → SNS email
-  naming the failed stage and the CloudWatch log stream.
-- Missed run (no report object in S3 by 22:30 IST on a trading day) →
-  heartbeat CloudWatch alarm → SNS.
+- Task exits non-zero, **or fails to start** (no container exit code, e.g.
+  `TaskFailedToStart`) → EventBridge rule on ECS task state change → SNS email
+  naming the task, exit code and stopped reason.
+- Scheduler can't launch the task → its dead-letter queue → CloudWatch alarm →
+  SNS.
+- **Missed report:** an independent check at **22:30 IST every day** (a small
+  Lambda on its own schedule, free tier) reads the session calendar. On a
+  session day with no *recorded SES acceptance* for that date, it alerts. This
+  catches a disabled schedule, a task that never started, a hang and a lost
+  email. Non-session days stay quiet.
 - Keep the alarm count small (each costs ~$0.10/month).
+
+### 9.1 Run safety (retries, reruns, partial failures)
+- **One run per date at a time:** a run takes a date-scoped lock in S3 using a
+  conditional create. A second concurrent start exits without doing anything.
+- **Consistent state:** each run writes its outputs (price history,
+  adjustments, index history, holding state) under a snapshot prefix for its
+  date. Only at the end does it switch a single `current` pointer, with a
+  conditional update. A crash mid-run leaves the previous snapshot in force.
+- **Reruns compare with the previous completed session**, never with an
+  earlier run of the same date.
+- **Email recorded:** before sending, the run records "sending". After SES
+  accepts, it records the message ID. A rerun with an accepted record does not
+  send again (unless forced). An ambiguous "sending" record with no ID (crash
+  or timeout during the call) is resent: a rare duplicate is preferred over a
+  missed report.
+- **Diagnostic runs can't touch production:** runs for a past date, or
+  `probe`, are read-only unless explicitly told to write. Their reports go
+  under `diagnostics/` and never count as delivery.
 
 ## 10. Scorecard
 
@@ -334,7 +427,21 @@ appended to the scorecard in S3 (`scorecard/suggestions.csv`) with date, symbol,
 stop, target, source track. Each day the bot evaluates suggestions 5, 10 and 20
 trading days old: return, return vs Nifty, whether target or stop was hit first.
 The daily report carries a one-line rolling summary; the full report has the
-table. Separately, a **backtest command** runs Track A rules over the stored
+table.
+
+**Scorecard rules (fixed before any data is collected, so results reflect
+trades the owner could actually have made):**
+- Buy ideas are entered at the **next session's open**. If that open is above
+  the entry zone's top, the idea is **unfilled** and is counted separately,
+  never as a win or loss. If the open is below the stop, it is filled and
+  immediately stopped.
+- If a later session's range crosses **both stop and target**, the **stop is
+  assumed to hit first** (conservative).
+- EXIT/WATCH verdicts are measured from the next session's open, i.e. "what
+  would have happened if you acted next morning".
+- The backtest uses a **point-in-time universe** (filters applied with data as
+  of each past date), and uses **separate tuning and evaluation periods**:
+  weights are picked on the earlier period and reported on the later one. Separately, a **backtest command** runs Track A rules over the stored
 history so thresholds can be tuned before trusting them.
 
 ## 11. Storage & secrets
@@ -342,15 +449,17 @@ history so thresholds can be tuned before trusting them.
 - **GitHub `Mint` repo (private):** code, Terraform, `holdings.csv`,
   `watchlist.csv`, `config.yaml`. Owner-edited; the task only reads the three
   input files via API.
-- **Mint's own S3 bucket (versioned, with noncurrent-version expiry):** price
-  history (Parquet, rolling ~400 trading days), reference data (sector map,
+- **Mint's own S3 bucket (versioned, with noncurrent-version expiry):** dated
+  snapshots behind a `current` pointer (§9.1), run records (lock, email
+  record), price history (Parquet, rolling ~400 trading days), index history,
+  adjustment records (kept forever), reference data (sector map,
   surveillance lists), research notes (for `previous_note`), last-good copy of
   owner inputs, reports, scorecard. Unlike the stateless `stocks-public`
   design, Mint is **stateful**: history, notes and scorecard accumulate, so
   versioning is what protects against a bad run overwriting good state.
 - **SSM Parameter Store (SecureString):** `ANTHROPIC_API_KEY`, GitHub
   read-only token. Injected into the task as secrets.
-- Repo must stay **private** (holdings and reports are personal).
+- Repo must be **private** before real holdings are entered (§5).
 - Image built and pushed to Mint's ECR; deploy flow (manual script vs CI) is
   the builder's call.
 
@@ -377,6 +486,10 @@ history so thresholds can be tuned before trusting them.
 - Runs on **AWS ECS Fargate**, no NAT Gateway, minimal spend; report by
   **email via SES** (no Telegram).
 - **AWS region `ap-southeast-2` (Sydney).**
+- **Repo goes private** before real holdings are entered; `master` is the
+  default branch (2026-11-28, after review).
+- **Stops ratchet on the whole position**; adding a lot resets the anchor; the
+  tightest owner stop applies (2026-11-28, after review).
 - **Everything lives in Mint.** `stocks-public` is reference only — copy
   patterns, share nothing.
 
@@ -386,6 +499,10 @@ history so thresholds can be tuned before trusting them.
 - SSM Parameter Store instead of Secrets Manager (free).
 - Claude spend cap $1/day (~$25/month).
 - Email layout: headline in subject, summary on top, full report below.
+- Changes after the 2026-11-28 review (`docs/superpowers/reviews/`): split
+  detection rules (§6.1), degraded-data behaviour (§6.2), industry-median
+  benchmark (§7.2), daily session-aware schedule and calendar (§4), run safety
+  (§9.1), missed-report check (§9), scorecard fill rules (§10).
 - All filter/score/signal thresholds and weights in §7 (starting defaults).
 - Holding verdict scheme and anti-flip-flop rule (warnings only; never delays EXIT).
 - Track A/B combination rules (§7.5): AI negative verdict = one strong signal.
