@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync
+      - run: uv run ruff check
+      - run: uv run ruff format --check
+      - run: uv run pytest
+
+  infra:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        if: hashFiles('infra/**/*.tf') != ''
+      - name: terraform fmt
+        if: hashFiles('infra/**/*.tf') != ''
+        run: terraform fmt -check -recursive infra
+      - name: terraform validate
+        if: hashFiles('infra/**/*.tf') != ''
+        run: |
+          terraform -chdir=infra init -backend=false
+          terraform -chdir=infra validate
