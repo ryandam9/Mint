@@ -150,3 +150,62 @@ def test_fetch_input_local_precedence(tmp_path):
     gh = _gh(lambda r: httpx.Response(200, text="fresh"))
     assert fetch_input("holdings.csv", gh, store, tmp_path) == ("local", "local")
     assert store.read_bytes("inputs/holdings.csv") is None
+
+
+def test_fetch_input_non_utf8_never_raises(tmp_path):
+    store = LocalStore(tmp_path / "s")
+    store.write_bytes("inputs/holdings.csv", "notes,caf\xe9".encode("cp1252"))
+    text, src = fetch_input("holdings.csv", None, store, None)
+    assert src == "cache" and text.startswith("notes,caf")
+    (tmp_path / "holdings.csv").write_bytes("a,b\r\n".encode("utf-16"))
+    assert fetch_input("holdings.csv", None, store, tmp_path) == ("a,b\r\n", "local")
+    (tmp_path / "holdings.csv").write_bytes("caf\xe9".encode("cp1252"))
+    assert fetch_input("holdings.csv", None, store, tmp_path)[1] == "local"
+    gh = _gh(lambda r: httpx.Response(200, content="x,caf\xe9".encode("cp1252")))
+    assert fetch_input("holdings.csv", gh, store, None)[1] == "github"
+
+
+def test_fetch_input_cache_write_failure_still_returns_text():
+    class Bad:
+        def read_bytes(self, key):
+            return None
+
+        def write_bytes(self, key, data, content_type=""):
+            raise OSError("disk")
+
+    gh = _gh(lambda r: httpx.Response(200, text="fresh"))
+    assert fetch_input("holdings.csv", gh, Bad(), None) == ("fresh", "github")
+
+
+def test_adjust_ex_date_equals_buy_date_not_adjusted():
+    adj = [Adjustment("ABC", date(2026, 10, 1), 0.5, "share_count")]
+    assert adjust_lots([lot()], adj, TODAY)[0] == [lot()]
+
+
+def test_adjust_cumulative_splits():
+    adj = [
+        Adjustment("ABC", date(2026, 11, 1), 0.5, "share_count"),
+        Adjustment("ABC", date(2026, 11, 10), 0.5, "share_count"),
+    ]
+    (out,), _ = adjust_lots([lot()], adj, TODAY)
+    assert (out.buy_price, out.stop_loss, out.quantity) == (250.0, 225.0, 40)
+
+
+def test_adjust_ignores_nonpositive_factor_and_quantity_rounding():
+    bad = [Adjustment("ABC", date(2026, 11, 1), 0.0, "share_count")]
+    assert adjust_lots([lot()], bad, TODAY)[0] == [lot()]
+    third = [Adjustment("ABC", date(2026, 11, 1), 1 / 3, "share_count")]
+    assert adjust_lots([lot(q=10)], third, TODAY)[0][0].quantity == 30
+    two_thirds = [Adjustment("ABC", date(2026, 11, 1), 2 / 3, "share_count")]
+    assert adjust_lots([lot(q=5)], two_thirds, TODAY)[0][0].quantity == 8  # 7.5 -> half-even 8
+
+
+def test_adjust_ex_date_after_as_of_not_applied():
+    adj = [Adjustment("ABC", date(2026, 11, 29), 0.5, "share_count")]
+    assert adjust_lots([lot()], adj, TODAY)[0] == [lot()]
+
+
+def test_parse_empty_and_missing_columns():
+    assert parse_holdings("", {"A"}, today=TODAY) == ([], [])
+    lots, issues = parse_holdings("symbol,qty\nA,1\n", {"A"}, today=TODAY)
+    assert lots == [] and len(issues) == 1 and issues[0].line == 1

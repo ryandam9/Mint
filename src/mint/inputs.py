@@ -23,6 +23,20 @@ IST = ZoneInfo("Asia/Kolkata")
 GITHUB_TIMEOUT = 30.0
 
 
+def decode_text(data: bytes) -> str:
+    """Decode owner-edited bytes without ever raising (utf-8, utf-16 BOM, else lossy)."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return data.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        log.warning("input is not valid UTF-8; decoding with replacement characters")
+        return data.decode("utf-8", errors="replace")
+
+
 def parse_holdings(
     text: str, known_symbols: set[str], today: date | None = None
 ) -> tuple[list[Lot], list[InputIssue]]:
@@ -104,8 +118,11 @@ def adjust_lots(
             if a.symbol != lt.symbol or not (lt.buy_date < a.ex_date <= as_of):
                 continue
             if a.kind == "share_count":
+                if not a.factor > 0:
+                    log.warning("ignoring non-positive factor for %s on %s", a.symbol, a.ex_date)
+                    continue
                 factor *= a.factor
-            elif a.ex_date == as_of:
+            elif a.kind == "other" and a.ex_date == as_of:
                 check.add(lt.symbol)
         if factor == 1.0:
             out.append(lt)
@@ -115,6 +132,7 @@ def adjust_lots(
                 lt.symbol,
                 lt.buy_date,
                 round(lt.buy_price * factor, 4),
+                # round() is round-half-even; never let a holding shrink to zero shares
                 max(1, round(lt.quantity / factor)),
                 None if lt.stop_loss is None else round(lt.stop_loss * factor, 4),
                 lt.notes,
@@ -175,7 +193,7 @@ class GithubFiles:
         if resp.status_code != 200:
             log.warning("github fetch of %s returned HTTP %s", path, resp.status_code)
             return None
-        return resp.text
+        return decode_text(resp.content)
 
 
 def fetch_input(
@@ -189,15 +207,18 @@ def fetch_input(
     if local_dir is not None:
         p = Path(local_dir) / name
         if p.is_file():
-            return p.read_text(encoding="utf-8"), "local"
+            return decode_text(p.read_bytes()), "local"
     key = f"inputs/{name}"
     if github is not None:
         text = github.get(name)
         if text is not None:
             if write_cache:
-                store.write_bytes(key, text.encode("utf-8"), content_type="text/plain")
+                try:
+                    store.write_bytes(key, text.encode("utf-8"), content_type="text/plain")
+                except Exception as e:  # cache is best-effort
+                    log.warning("could not cache %s: %s", key, type(e).__name__)
             return text, "github"
     cached = store.read_bytes(key)
     if cached is not None:
-        return cached.decode("utf-8"), "cache"
+        return decode_text(cached), "cache"
     return None, "missing"
