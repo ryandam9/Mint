@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 from collections.abc import Callable
@@ -64,3 +65,40 @@ def probe(date_: datetime | None) -> None:
     else:
         click.echo("surveillance not configured")
     sys.exit(0 if bhav_ok else 2)
+
+
+@main.command()
+@click.option("--days", type=int, default=None, help="Trading days (default: config).")
+@click.option("--end", "end_", type=click.DateTime(["%Y-%m-%d"]), default=None)
+@click.option("--local-store", type=click.Path(file_okay=False), default=None)
+def backfill(days: int | None, end_: datetime | None, local_store: str | None) -> None:
+    """Build adjusted price history and write it as the first snapshot."""
+    import logging
+    from pathlib import Path
+
+    from mint.history import backfill as run_backfill
+    from mint.history import write_backfill_snapshot
+    from mint.store import LocalStore, S3Store
+
+    logging.basicConfig(level=logging.WARNING, format="%(message)s")
+    cfg = default_config()
+    cal = Calendar.from_config(cfg)
+    n = days or cfg.run.history_trading_days
+    if end_ is not None:
+        end = end_.date()
+    else:
+        today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+        end = cal.previous_session(today + timedelta(days=1))
+    if local_store:
+        store = LocalStore(Path(local_store))
+    else:
+        store = S3Store(os.environ["MINT_BUCKET"])
+    nse = NseArchive(timeout_s=cfg.run.http_timeout_s, surveillance_url=cfg.run.surveillance_url)
+    history, adjustments, index_history = run_backfill(nse, end, n, cal)
+    prefix = write_backfill_snapshot(store, end, history, adjustments, index_history)
+    click.echo(
+        f"wrote {prefix}: {history['date'].nunique()} dates, {history['symbol'].nunique()} "
+        f"symbols, {len(index_history)} index rows, {len(adjustments)} adjustments"
+    )
+    for a in adjustments:
+        click.echo(f"adjustment {a.symbol} {a.ex_date.isoformat()} {a.factor:.4f} {a.kind}")
