@@ -91,3 +91,15 @@ class MarketOverview:
     declines: int
     strong_industries: list[str]
     weak_industries: list[str]
+
+
+@dataclass(frozen=True)
+class DailyResult:
+    as_of: date
+    market: MarketOverview
+    holdings: list[HoldingVerdict]
+    buy_ideas: list[BuyIdea]
+    top_setups: list[BuyIdea]
+    unusual: list[UnusualActivity]
+    warnings: list[str]
+    input_issues: list[InputIssue]

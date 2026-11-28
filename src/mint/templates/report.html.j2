@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ subject }}</title>
+</head>
+<body style="margin:0;padding:0;background:#f3f4f6;">
+<div style="max-width:600px;margin:0 auto;padding:12px;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;font-size:16px;line-height:1.4;color:#111827;background:#ffffff;overflow-wrap:anywhere;">
+{% macro badge(v) %}<span style="display:inline-block;padding:2px 8px;border-radius:4px;font-size:13px;font-weight:700;background:{{ colours.get(v, ('#6b7280', '#ffffff'))[0] }};color:{{ colours.get(v, ('#6b7280', '#ffffff'))[1] }};">{{ v }}</span>{% endmacro %}
+<h1 style="font-size:20px;margin:0 0 4px 0;">Mint · {{ day }}</h1>
+<p style="margin:0 0 10px 0;font-size:14px;color:#374151;">{{ market_line }}</p>
+
+{% for w in r.warnings %}
+<p style="margin:0 0 8px 0;padding:8px;background:#fff4e5;border-left:4px solid #e65100;font-size:14px;">&#9888; {{ w }}</p>
+{% endfor %}
+
+<h2 style="font-size:16px;margin:14px 0 6px 0;border-bottom:2px solid #111827;">YOUR HOLDINGS</h2>
+{% for h in holdings %}
+<p style="margin:0 0 8px 0;">{{ badge(h.verdict) }} <b>{{ h.symbol }}</b> {{ pct(h.pnl_pct) }}{% if was[h.symbol] %} <span style="font-size:13px;color:#6b7280;">({{ was[h.symbol] }})</span>{% endif %}
+{% if first_reason[h.symbol] %}<br><span style="font-size:14px;color:#374151;">{{ first_reason[h.symbol] }}</span>{% endif %}</p>
+{% else %}
+<p style="margin:0;color:#6b7280;">No holdings.</p>
+{% endfor %}
+
+<h2 style="font-size:16px;margin:14px 0 6px 0;border-bottom:2px solid #111827;">BUY IDEAS</h2>
+{% for i in summary_ideas %}
+<p style="margin:0 0 8px 0;"><b>{{ i.symbol }}</b> <span style="font-size:13px;color:#6b7280;">{{ i.industry }}</span><br>
+<span style="font-size:14px;">Entry {{ inr(i.entry_low) }}–{{ inr(i.entry_high) }}<br>SL {{ inr(i.stop) }} · Target {{ inr(i.target) }}</span></p>
+{% else %}
+<p style="margin:0;color:#6b7280;">No buy ideas today.</p>
+{% endfor %}
+
+<h2 style="font-size:18px;margin:24px 0 6px 0;border-top:4px solid #111827;padding-top:8px;">Full report</h2>
+
+<h3 style="font-size:16px;margin:12px 0 6px 0;">Holdings detail</h3>
+{% for h in holdings %}
+<div style="margin:0 0 10px 0;padding:8px;border:1px solid #d1d5db;border-radius:6px;">
+<p style="margin:0 0 4px 0;">{{ badge(h.verdict) }} <b>{{ h.symbol }}</b>{% if was[h.symbol] %} <span style="font-size:13px;color:#6b7280;">({{ was[h.symbol] }})</span>{% endif %}</p>
+<p style="margin:0 0 4px 0;font-size:14px;">Close {{ inr(h.close) }} · P&amp;L {{ pct(h.pnl_pct) }}<br>Stop {{ inr(h.stop) }} · Qty {{ h.quantity }} · Avg {{ inr(h.avg_price) }}</p>
+{% if h.signals %}
+<ul style="margin:0;padding-left:18px;font-size:14px;">
+{% for s in h.signals %}
+<li><span style="color:#6b7280;">{{ s.strength }}</span> · {{ s.reason }}</li>
+{% endfor %}
+</ul>
+{% endif %}
+</div>
+{% endfor %}
+
+<h3 style="font-size:16px;margin:16px 0 6px 0;">Top {{ setups|length }} setups</h3>
+{% for i in setups %}
+<div style="margin:0 0 8px 0;padding:6px 8px;border-bottom:1px solid #e5e7eb;font-size:14px;">
+<b>{{ i.symbol }}</b> <span style="color:#6b7280;">{{ i.industry }} · score {{ '%.0f'|format(i.score) }}</span><br>
+Close {{ inr(i.close) }} · Entry {{ inr(i.entry_low) }}–{{ inr(i.entry_high) }}<br>
+SL {{ inr(i.stop) }} · Target {{ inr(i.target) }}<br>
+<span style="color:#374151;">{{ i.reasons|join('; ') }}</span>
+</div>
+{% else %}
+<p style="margin:0;color:#6b7280;">No setups.</p>
+{% endfor %}
+
+<h3 style="font-size:16px;margin:16px 0 6px 0;">Unusual activity</h3>
+{% for u in r.unusual %}
+<p style="margin:0 0 6px 0;font-size:14px;"><b>{{ u.symbol }}</b> <span style="color:#6b7280;">{{ u.industry }}</span><br>Volume {{ '%.1f'|format(u.volume_multiple) }}x · delivery {{ '%.0f'|format(u.deliv_pct) }}% · {{ pct(u.pct_change) }}</p>
+{% else %}
+<p style="margin:0;color:#6b7280;">Nothing unusual.</p>
+{% endfor %}
+
+{% if r.input_issues %}
+<h3 style="font-size:16px;margin:16px 0 6px 0;">Input issues</h3>
+{% for i in r.input_issues %}
+<p style="margin:0 0 6px 0;font-size:14px;">{{ i.file }}, line {{ i.line }}: {{ i.message }}</p>
+{% endfor %}
+{% endif %}
+
+<p style="margin:20px 0 0 0;padding-top:8px;border-top:1px solid #d1d5db;font-size:12px;color:#6b7280;">{{ footer }}</p>
+</div>
+</body>
+</html>
