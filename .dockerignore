@@ -1,0 +1,13 @@
+.git
+.venv
+.pytest_cache
+.ruff_cache
+__pycache__
+*.pyc
+data/
+out/
+tests/
+infra/
+docs/
+.superpowers/
+.claude/

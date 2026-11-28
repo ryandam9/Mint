@@ -1,0 +1,9 @@
+# Copy to backend.hcl (gitignored) and fill in, then:
+#   terraform init -backend-config=backend.hcl
+# Create the state bucket first with infra/bootstrap.
+
+bucket       = "your-terraform-state-bucket"
+key          = "mint/terraform.tfstate"
+region       = "ap-southeast-2"
+encrypt      = true
+use_lockfile = true

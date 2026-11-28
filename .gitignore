@@ -11,3 +11,6 @@ out/
 infra/terraform.tfvars
 .terraform/
 *.tfstate*
+infra/.build/
+infra/backend.hcl
+.terraform.lock.hcl
