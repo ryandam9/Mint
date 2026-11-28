@@ -175,7 +175,8 @@ def _index_bytes(d, close):
 def test_fill_gaps_fetches_missing():
     h = build((MON, {"AAA": (99, 100)}), (TUE, {"AAA": (100, 101)}))
     arch = FakeArchive({WED: day_df(WED, {"AAA": (101, 102)})})
-    h2, adj, issues, gaps = fill_gaps(h, arch, CAL, WED, 400)
+    r = fill_gaps(h, arch, CAL, WED, 400)
+    h2, adj, issues, gaps = r.history, r.adjustments, r.issues, r.gaps
     assert gaps == [] and issues == [] and adj == []
     assert sorted(h2.date.unique()) == [pd.Timestamp(d) for d in (MON, TUE, WED)]
     # then appending Thu has no issue
@@ -188,7 +189,8 @@ def test_fill_gaps_fetches_missing():
 def test_fill_gaps_records_unfetchable():
     h = build((MON, {"AAA": (99, 100)}))
     arch = FakeArchive({WED: day_df(WED, {"AAA": (120, 121)})})  # Tue missing
-    h2, adj, issues, gaps = fill_gaps(h, arch, CAL, WED, 400)
+    r = fill_gaps(h, arch, CAL, WED, 400)
+    h2, adj, issues, gaps = r.history, r.adjustments, r.issues, r.gaps
     assert gaps == [TUE]
     assert adj == [] and len(issues) == 1  # AAA 100 -> prev 120 spans the missing Tue
     assert len(h2) == 2
@@ -201,23 +203,26 @@ def test_cash_dividend_no_change():
 
 
 def test_non_ratio_adjustment_is_other():
-    h = build((MON, {"AAA": (1000, 1000)}))
-    h, adj, _ = append_day(h, day_df(TUE, {"AAA": (930, 931)}), 400, set())
+    others = {f"S{i}": (50, 50) for i in range(40)}
+    h = build((MON, {"AAA": (1000, 1000), **others}))
+    h, adj, _ = append_day(h, day_df(TUE, {"AAA": (930, 931), **others}), 400, set())
     assert adj == [Adjustment("AAA", TUE, 0.93, "other")]
     assert abs(h[h.date == pd.Timestamp(MON)].close.iloc[0] - 930) < 1e-9
 
 
 def test_rerun_after_split_idempotent():
-    h = build((MON, {"AAA": (1000, 1000)}), (TUE, {"AAA": (1000, 1010)}))
+    h0 = build((MON, {"AAA": (1000, 1000)}), (TUE, {"AAA": (1000, 1010)}))
     d3 = day_df(WED, {"AAA": (505, 510)})
-    h, adj1, _ = append_day(h, d3, 400, set())
+    h, adj1, _ = append_day(h0, d3, 400, set())
+    # replay on the already-adjusted history: nothing new is inferred
     h, adj2, _ = append_day(h, d3, 400, set())
+    assert adj2 == []
     a = h[h.symbol == "AAA"].sort_values("date")
     assert list(a.close) == [500, 505, 510]
-    assert len(merge_adjustments([], adj1 + adj2)) == 1
-    # even replaying onto the pre-split history yields a single recorded adjustment
-    merged = merge_adjustments(adj1, adj1)
-    assert merged == adj1
+    # replay on the original pre-split history (e.g. a crashed run): same result, one record
+    h_again, adj3, _ = append_day(h0, d3, 400, set())
+    assert merge_adjustments(adj1, adj3) == adj1
+    assert h_again.equals(h)
 
 
 def test_nifty_return():
@@ -317,7 +322,85 @@ def test_stale_file_on_holiday_is_skipped_not_a_gap():
 
     h = build((MON, {"AAA": (99, 100)}))
     arch = Stale({MON: day_df(MON, {"AAA": (99, 100)}), WED: day_df(WED, {"AAA": (100, 101)})})
-    h2, adj, issues, gaps = fill_gaps(h, arch, CAL, WED, 400)  # Tue serves Mon's file again
-    assert gaps == [] and adj == [] and len(h2) == 2
-    h3, _, _ = backfill(arch, WED, 3, CAL)[0], None, None
-    assert len(h3) == 2
+    r = fill_gaps(h, arch, CAL, WED, 400)  # Tue serves Mon's file again
+    assert r.gaps == [] and r.adjustments == [] and len(r.history) == 2
+    assert r.stale == [TUE]
+    assert len(backfill(arch, WED, 2, CAL)[0]) == 2
+
+
+def test_upto_stale_reported_unavailable():
+    class Stale(FakeArchive):
+        def bhavcopy(self, d):
+            return super().bhavcopy(d if d in self.days else TUE)
+
+    h = build((MON, {"AAA": (99, 100)}), (TUE, {"AAA": (100, 101)}))
+    arch = Stale({TUE: day_df(TUE, {"AAA": (100, 101)})})
+    r = fill_gaps(h, arch, CAL, WED, 400)
+    assert r.stale == [WED] and len(r.history) == 2  # upto not published yet
+
+
+SAT, SUN = date(2026, 11, 28), date(2026, 11, 29)
+FRI, MON2 = date(2026, 11, 27), date(2026, 11, 30)
+
+
+def _weekend_archive():
+    """Fri, unlisted Sunday (Muhurat-like), Mon. Other days (Sat) serve Fri's file again."""
+
+    class A(FakeArchive):
+        def bhavcopy(self, d):
+            return super().bhavcopy(d if d in self.days else FRI)
+
+    rows = {f"S{i}": (100, 100) for i in range(20)}
+    return A(
+        {
+            FRI: day_df(FRI, {k: (v[0], 100) for k, v in rows.items()}),
+            SUN: day_df(SUN, {k: (100, 103) for k in rows}),
+            MON2: day_df(MON2, {k: (103, 104) for k in rows}),
+        },
+        {FRI: 1.0, SUN: 2.0, MON2: 3.0},
+    )
+
+
+def test_fill_gaps_discovers_unlisted_sunday():
+    arch = _weekend_archive()
+    h = build((date(2026, 11, 26), {f"S{i}": (100, 100) for i in range(20)}))
+    r = fill_gaps(h, arch, CAL, MON2, 400)
+    assert r.unlisted == [SUN] and r.adjustments == [] and r.issues == []
+    assert r.stale == [] and r.gaps == []
+    assert pd.Timestamp(SUN) in set(r.history.date)
+
+
+def test_backfill_discovers_unlisted_sunday_and_counts_accepted():
+    notices: list[str] = []
+    h, adj, ih = backfill(_weekend_archive(), MON2, 3, CAL, notices=notices)
+    assert adj == [] and h.date.nunique() == 3
+    assert notices == [f"unlisted session found: {SUN} - add to extra_sessions"]
+    assert len(ih) == 3  # index fetched for the unlisted session too
+
+
+def test_market_wide_mismatch_suppresses_other_adjustments():
+    rows = {f"S{i}": (100, 100) for i in range(10)}
+    h = build((MON, rows))
+    day = {k: ((103, 103) if i < 6 else (100, 100)) for i, k in enumerate(rows)}
+    h2, adj, issues = append_day(h, day_df(TUE, day), 400, set())
+    assert adj == []
+    assert sum(1 for i in issues if i.symbol != "*") == 6
+    assert sum(1 for i in issues if i.symbol == "*") == 1
+    assert list(h2[h2.date == pd.Timestamp(MON)].close) == [100] * 10  # history untouched
+
+
+def test_market_wide_still_applies_clean_split():
+    rows = {f"S{i}": (100, 100) for i in range(10)}
+    h = build((MON, rows))
+    day = {k: ((103, 103) if i < 6 else (100, 100)) for i, k in enumerate(rows)}
+    day["S9"] = (50, 50)  # clean 1:2 split
+    _, adj, _ = append_day(h, day_df(TUE, day), 400, set())
+    assert adj == [Adjustment("S9", TUE, 0.5, "share_count")]
+
+
+def test_backfill_fetches_index_when_bhavcopy_404():
+    sessions = CAL.sessions_between(date(2026, 11, 16), date(2026, 11, 20))
+    days = {d: day_df(d, {"AAA": (100, 100)}) for d in sessions if d != sessions[2]}
+    arch = FakeArchive(days, {d: 1.0 for d in sessions})
+    h, _, ih = backfill(arch, sessions[-1], 5, CAL)
+    assert h.date.nunique() == 4 and len(ih) == 5

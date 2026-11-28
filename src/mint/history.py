@@ -12,6 +12,7 @@ from typing import Literal
 import pandas as pd
 
 from mint.calendar import Calendar
+from mint.config import HistoryConfig, default_config
 from mint.nse import NseArchive, NseUnavailable, parse_bhavcopy, parse_index_close
 from mint.store import Store
 
@@ -65,9 +66,15 @@ def empty_index_history() -> pd.DataFrame:
 # --- classification -------------------------------------------------------------------------
 
 
-def classify_factor(factor: float) -> Literal["share_count", "other"]:
+def _params(params: HistoryConfig | None) -> HistoryConfig:
+    return params or default_config().history
+
+
+def classify_factor(
+    factor: float, tolerance: float = SHARE_COUNT_TOL
+) -> Literal["share_count", "other"]:
     for f in SHARE_COUNT_FACTORS:
-        if abs(factor / f - 1) <= SHARE_COUNT_TOL:
+        if abs(factor / f - 1) <= tolerance:
             return "share_count"
     return "other"
 
@@ -101,19 +108,21 @@ def gap_symbols_for(history: pd.DataFrame, day: date, unfetchable: list[date]) -
     return out
 
 
-def _fetch_day(archive: NseArchive, s: date) -> pd.DataFrame | None:
+def _fetch_day(archive: NseArchive, s: date, quiet: bool = False) -> pd.DataFrame | None:
     """Parsed bhavcopy for session ``s``, or None if unavailable.
 
-    On unlisted holidays the archive serves the previous session's file again (its rows carry
-    the earlier date); that is not a session, so it is skipped without being a gap.
+    On holidays the archive serves the previous session's file again (its rows carry the
+    earlier date); callers detect that with ``_is_stale``.
     """
     try:
         raw = archive.bhavcopy(s)
     except NseUnavailable as e:
-        log.warning("bhavcopy %s unavailable: %s", s, e)
+        if not quiet:
+            log.warning("bhavcopy %s unavailable: %s", s, e)
         return None
     if raw is None:
-        log.warning("bhavcopy %s not available", s)
+        if not quiet:
+            log.warning("bhavcopy %s not available", s)
         return None
     return parse_bhavcopy(raw)
 
@@ -125,14 +134,26 @@ def _is_stale(df: pd.DataFrame, s: date) -> bool:
 # --- appending ------------------------------------------------------------------------------
 
 
+MARKET_WIDE = "*"  # DataIssue.symbol marking a day-level flag (probable missed session)
+
+
 def append_day(
     history: pd.DataFrame,
     day: pd.DataFrame,
     keep_days: int,
     gap_symbols: set[str],
     min_factor_dev: float = 0.02,
+    max_other_fraction: float = 0.05,
+    share_count_tolerance: float = SHARE_COUNT_TOL,
 ) -> tuple[pd.DataFrame, list[Adjustment], list[DataIssue]]:
-    """Append one session's bhavcopy rows, adjusting stored history for corporate actions."""
+    """Append one session's bhavcopy rows, adjusting stored history for corporate actions.
+
+    Backstop against a session the calendar doesn't know: if more than ``max_other_fraction``
+    of the compared symbols show a non-share-count mismatch, no ``other`` adjustment is
+    inferred that day. Each such symbol gets a DataIssue "market-wide prev_close mismatch:
+    probable missed session" plus one day-level DataIssue with ``symbol == MARKET_WIDE``
+    (the caller's flag that the day needs attention). Clean share-count ratios still apply.
+    """
     day = day[day["series"].isin(KEEP_SERIES)]
     adjustments: list[Adjustment] = []
     issues: list[DataIssue] = []
@@ -143,21 +164,44 @@ def append_day(
 
     # Replacing the day makes re-appends idempotent: comparison is vs. rows strictly before D.
     history = history[history["date"] != d_ts].copy()
-    prior = history.sort_values("date").groupby("symbol").tail(1).set_index("symbol")["close"]
+    before = history[history["date"] < d_ts]
+    prior = before.sort_values("date").groupby("symbol").tail(1).set_index("symbol")["close"]
 
-    factors: dict[str, float] = {}
+    compared = 0
+    mismatches: list[tuple[str, float]] = []
     for sym, prev_close in zip(day["symbol"], day["prev_close"], strict=True):
         last = prior.get(sym)
         if last is None or pd.isna(last) or pd.isna(prev_close) or last <= 0 or prev_close <= 0:
             continue
         factor = float(prev_close) / float(last)
-        if abs(factor - 1) <= min_factor_dev:
-            continue
         if sym in gap_symbols:
-            issues.append(DataIssue(sym, d, "price discontinuity across missing session"))
+            if abs(factor - 1) > min_factor_dev:
+                issues.append(DataIssue(sym, d, "price discontinuity across missing session"))
+            continue
+        compared += 1
+        if abs(factor - 1) > min_factor_dev:
+            mismatches.append((sym, factor))
+
+    kinds = {sym: classify_factor(f, share_count_tolerance) for sym, f in mismatches}
+    n_other = sum(1 for k in kinds.values() if k == "other")
+    market_wide = compared > 0 and n_other / compared > max_other_fraction
+    if market_wide:
+        issues.append(
+            DataIssue(
+                MARKET_WIDE, d, f"{n_other} of {compared} symbols mismatch prev_close: "
+                "probable missed session (check holidays/extra_sessions)",
+            )
+        )  # fmt: skip
+
+    factors: dict[str, float] = {}
+    for sym, factor in mismatches:
+        if kinds[sym] == "other" and market_wide:
+            issues.append(
+                DataIssue(sym, d, "market-wide prev_close mismatch: probable missed session")
+            )
             continue
         factors[sym] = factor
-        adjustments.append(Adjustment(sym, d, factor, classify_factor(factor)))
+        adjustments.append(Adjustment(sym, d, factor, kinds[sym]))
 
     if factors:
         mask = history["symbol"].isin(factors)
@@ -177,35 +221,90 @@ def append_day(
     return history, adjustments, issues
 
 
+def _append(
+    history: pd.DataFrame, df: pd.DataFrame, s: date, gaps: list[date], keep_days: int, p
+) -> tuple[pd.DataFrame, list[Adjustment], list[DataIssue]]:
+    return append_day(
+        history,
+        df,
+        keep_days,
+        gap_symbols_for(history, s, gaps),
+        p.min_factor_dev,
+        p.max_other_adjust_fraction,
+        p.share_count_tolerance,
+    )
+
+
+def _day_status(
+    archive: NseArchive, calendar: Calendar, s: date
+) -> tuple[pd.DataFrame | None, str]:
+    """Fetch day ``s``. Status: ``ok``, ``gap`` (calendar session unfetchable), ``stale``
+    (file repeats an earlier date) or ``none`` (non-calendar day with nothing to take)."""
+    is_session = calendar.is_session(s)
+    df = _fetch_day(archive, s, quiet=not is_session)
+    if df is None:
+        return None, "gap" if is_session else "none"
+    if _is_stale(df, s):
+        if is_session:
+            log.warning(
+                "weekday %s looks like an unlisted holiday (archive repeats an earlier file); "
+                "add to config holidays",
+                s,
+            )
+            return None, "stale"
+        return None, "none"
+    return df, "ok"
+
+
+def _unlisted(s: date) -> str:
+    return f"unlisted session found: {s} - add to extra_sessions"
+
+
+@dataclass
+class FillResult:
+    history: pd.DataFrame
+    adjustments: list[Adjustment]
+    issues: list[DataIssue]
+    gaps: list[date]  # calendar sessions the archive could not supply
+    stale: list[date]  # calendar sessions whose file merely repeated an earlier one
+    unlisted: list[date]  # non-calendar days that turned out to be real sessions (added)
+
+
 def fill_gaps(
     history: pd.DataFrame,
     archive: NseArchive,
     calendar: Calendar,
     upto: date,
     keep_days: int,
-) -> tuple[pd.DataFrame, list[Adjustment], list[DataIssue], list[date]]:
-    """Fetch sessions after the last stored date through ``upto`` (inclusive), oldest first.
+    params: HistoryConfig | None = None,
+) -> FillResult:
+    """Fetch every day after the last stored date through ``upto`` (inclusive), oldest first.
 
-    Returns the unfetchable sessions (404 or archive unavailable) as the last item.
+    Calendar sessions are required (404/unavailable -> ``gaps``; a repeated earlier file ->
+    ``stale``, so a caller can tell "``upto`` not available" apart from success). Non-calendar
+    days (weekends, configured holidays) are probed: a file whose rows carry the requested
+    date is an unlisted session and is appended; 404/stale is skipped silently.
     """
-    adjustments: list[Adjustment] = []
-    issues: list[DataIssue] = []
-    gaps: list[date] = []
+    p = _params(params)
+    res = FillResult(history, [], [], [], [], [])
     if history.empty:
-        return history, adjustments, issues, gaps
-    last = history["date"].max().date()
-    for s in calendar.sessions_between(last + timedelta(days=1), upto):
-        df = _fetch_day(archive, s)
-        if df is None:
-            gaps.append(s)
-            continue
-        if _is_stale(df, s):
-            log.warning("bhavcopy %s repeats an earlier session; treated as holiday", s)
-            continue
-        history, adj, iss = append_day(history, df, keep_days, gap_symbols_for(history, s, gaps))
-        adjustments = merge_adjustments(adjustments, adj)
-        issues += iss
-    return history, adjustments, issues, gaps
+        return res
+    cur = history["date"].max().date() + timedelta(days=1)
+    while cur <= upto:
+        df, status = _day_status(archive, calendar, cur)
+        if status == "gap":
+            res.gaps.append(cur)
+        elif status == "stale":
+            res.stale.append(cur)
+        elif df is not None:
+            if not calendar.is_session(cur):
+                log.warning(_unlisted(cur))
+                res.unlisted.append(cur)
+            res.history, adj, iss = _append(res.history, df, cur, res.gaps, keep_days, p)
+            res.adjustments = merge_adjustments(res.adjustments, adj)
+            res.issues += iss
+        cur += timedelta(days=1)
+    return res
 
 
 # --- index history --------------------------------------------------------------------------
@@ -225,6 +324,7 @@ def nifty_return(
     as_of: date,
     sessions: int = 21,
     calendar: Calendar | None = None,
+    max_stale_sessions: int = 2,
 ) -> float | None:
     """Return of Nifty 50 over ``sessions`` sessions to ``as_of``; None if stale or too short."""
     ih = index_history[index_history["date"] <= pd.Timestamp(as_of)].sort_values("date")
@@ -235,7 +335,7 @@ def nifty_return(
         age = len(calendar.sessions_between(last_d + timedelta(days=1), as_of))
     else:
         age = int(pd.bdate_range(last_d + timedelta(days=1), as_of).size)
-    if age > 2:
+    if age > max_stale_sessions:
         return None
     start, end = float(ih["close"].iloc[-1 - sessions]), float(ih["close"].iloc[-1])
     if start <= 0:
@@ -300,45 +400,61 @@ def save_adjustments(store: Store, prefix: str, adjustments: list[Adjustment]) -
 
 
 def backfill(
-    archive: NseArchive, end: date, trading_days: int, calendar: Calendar
+    archive: NseArchive,
+    end: date,
+    trading_days: int,
+    calendar: Calendar,
+    params: HistoryConfig | None = None,
+    notices: list[str] | None = None,
 ) -> tuple[pd.DataFrame, list[Adjustment], pd.DataFrame]:
     """Build history for the last ``trading_days`` sessions ending at ``end``.
 
-    Walks sessions backwards from ``end``, skips archive 404s (logged), then appends
-    oldest to newest through ``append_day`` so splits/bonuses are adjusted consistently.
+    Walks calendar days backwards from ``end`` (non-calendar days are probed for unlisted
+    sessions, which are reported in ``notices``) until ``trading_days`` real sessions are
+    accepted, so holidays don't eat the count. Archive 404s on calendar sessions are logged
+    and recorded as gaps. Accepted days are then appended oldest to newest via ``append_day``.
     """
-    sessions: list[date] = []
+    p = _params(params)
+    accepted: list[tuple[date, pd.DataFrame]] = []
+    gaps: list[date] = []
+    index_raw: dict[date, bytes] = {}
     cur = end
-    if not calendar.is_session(cur):
-        cur = calendar.previous_session(cur)
-    while len(sessions) < trading_days:
-        sessions.append(cur)
-        cur = calendar.previous_session(cur)
-    sessions.reverse()
+    for _ in range(trading_days * 2 + 30):
+        if len(accepted) >= trading_days:
+            break
+        df, status = _day_status(archive, calendar, cur)
+        if status == "gap":
+            gaps.append(cur)
+        if df is not None:
+            if not calendar.is_session(cur):
+                msg = _unlisted(cur)
+                log.warning(msg)
+                if notices is not None:
+                    notices.append(msg)
+            accepted.append((cur, df))
+        if calendar.is_session(cur) or df is not None:
+            try:  # index file is independent of the bhavcopy being available
+                raw = archive.index_close(cur)
+            except NseUnavailable as e:
+                log.warning("index %s unavailable: %s", cur, e)
+                raw = None
+            if raw is not None:
+                index_raw[cur] = raw
+        cur -= timedelta(days=1)
+    accepted.reverse()
 
     history = empty_history()
     index_history = empty_index_history()
     adjustments: list[Adjustment] = []
-    gaps: list[date] = []
-    for s in sessions:
-        df = _fetch_day(archive, s)
-        if df is None:
-            gaps.append(s)
-            continue
-        if _is_stale(df, s):
-            log.warning("bhavcopy %s repeats an earlier session; treated as holiday", s)
-            continue
-        history, adj, iss = append_day(history, df, trading_days, gap_symbols_for(history, s, gaps))
+    for s, df in accepted:
+        history, adj, iss = _append(history, df, s, gaps, trading_days, p)
         adjustments = merge_adjustments(adjustments, adj)
         for i in iss:
             log.warning("%s %s: %s", i.symbol, i.day, i.message)
-        try:
-            idx_raw = archive.index_close(s)
-        except NseUnavailable as e:
-            log.warning("index %s unavailable: %s", s, e)
-            idx_raw = None
-        if idx_raw is not None:
-            index_history = append_index_day(index_history, idx_raw, trading_days)
+    first = accepted[0][0] if accepted else end
+    for s in sorted(index_raw):
+        if s >= first:
+            index_history = append_index_day(index_history, index_raw[s], trading_days)
     return history, adjustments, index_history
 
 

@@ -42,5 +42,10 @@ run:
   hard_deadline_ist: "23:00"
   surveillance_url: null   # ASM/GSM list URL on nsearchives; set in Task 12
   http_timeout_s: 30
+history:
+  min_factor_dev: 0.02              # prev_close vs stored close mismatch below this is ignored
+  share_count_tolerance: 0.01       # relative tolerance for matching split/bonus ratios
+  max_other_adjust_fraction: 0.05   # above this share of symbols mismatching, assume a missed session
+  index_max_stale_sessions: 2       # Nifty return is None when the last index value is older
 holidays: []        # NSE trading holidays, YYYY-MM-DD; owner updates yearly from NSE circulars
 extra_sessions: []  # special sessions (e.g. Saturday sessions, Muhurat trading)

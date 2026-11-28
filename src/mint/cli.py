@@ -94,11 +94,14 @@ def backfill(days: int | None, end_: datetime | None, local_store: str | None) -
     else:
         store = S3Store(os.environ["MINT_BUCKET"])
     nse = NseArchive(timeout_s=cfg.run.http_timeout_s, surveillance_url=cfg.run.surveillance_url)
-    history, adjustments, index_history = run_backfill(nse, end, n, cal)
+    notices: list[str] = []
+    history, adjustments, index_history = run_backfill(nse, end, n, cal, cfg.history, notices)
     prefix = write_backfill_snapshot(store, end, history, adjustments, index_history)
     click.echo(
         f"wrote {prefix}: {history['date'].nunique()} dates, {history['symbol'].nunique()} "
         f"symbols, {len(index_history)} index rows, {len(adjustments)} adjustments"
     )
+    for msg in notices:
+        click.echo(f"notice: {msg}")
     for a in adjustments:
         click.echo(f"adjustment {a.symbol} {a.ex_date.isoformat()} {a.factor:.4f} {a.kind}")

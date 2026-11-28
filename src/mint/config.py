@@ -73,12 +73,21 @@ class RunConfig:
 
 
 @dataclass(frozen=True)
+class HistoryConfig:
+    min_factor_dev: float
+    share_count_tolerance: float
+    max_other_adjust_fraction: float
+    index_max_stale_sessions: int
+
+
+@dataclass(frozen=True)
 class Config:
     universe: UniverseConfig
     scoring: ScoringConfig
     unusual: UnusualConfig
     holdings: HoldingsConfig
     run: RunConfig
+    history: HistoryConfig
     holidays: frozenset[date]
     extra_sessions: frozenset[date]
 
@@ -93,6 +102,7 @@ _SECTIONS: dict[str, type] = {
     "unusual": UnusualConfig,
     "holdings": HoldingsConfig,
     "run": RunConfig,
+    "history": HistoryConfig,
 }
 _DATE_LISTS = ("holidays", "extra_sessions")
 

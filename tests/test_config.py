@@ -52,3 +52,10 @@ def test_repo_root_owner_override_yields_defaults():
 
     text = (Path(__file__).parent.parent / "config.yaml").read_text()
     assert load_config(text) == default_config()
+
+
+def test_history_section_defaults_and_override():
+    h = default_config().history
+    assert (h.min_factor_dev, h.share_count_tolerance) == (0.02, 0.01)
+    assert (h.max_other_adjust_fraction, h.index_max_stale_sessions) == (0.05, 2)
+    assert load_config("history:\n  min_factor_dev: 0.03\n").history.min_factor_dev == 0.03
