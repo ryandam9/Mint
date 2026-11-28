@@ -12,6 +12,7 @@ from mint.nse import (
     parse_bhavcopy,
     parse_index_close,
     parse_industry_list,
+    parse_surveillance,
 )
 
 FIX = Path(__file__).parent / "fixtures"
@@ -124,19 +125,48 @@ def test_retry_then_success_and_timeout():
     assert len(n) == 2
 
 
-def test_surveillance_unset_returns_none():
+def test_surveillance_default_url():
+    seen = []
+
     def handler(req):
-        raise AssertionError("no request expected")
-
-    assert _archive(handler).surveillance() is None
-
-
-def test_surveillance_uses_url():
-    def handler(req):
-        assert str(req.url) == "https://example.com/asm.csv"
+        seen.append(req.url.path)
         return httpx.Response(200, content=b"a")
 
-    assert _archive(handler, surveillance_url="https://example.com/asm.csv").surveillance() == b"a"
+    assert _archive(handler).surveillance(date(2026, 11, 27)) == b"a"
+    assert seen == ["/content/cm/REG_IND271126.csv"]
+
+
+def test_surveillance_404_is_none():
+    assert _archive(lambda req: httpx.Response(404)).surveillance(date(2026, 11, 27)) is None
+
+
+def test_surveillance_override_template():
+    def handler(req):
+        assert str(req.url) == "https://example.com/x/REG_IND271126.csv"
+        return httpx.Response(200, content=b"a")
+
+    arch = _archive(handler, surveillance_url="https://example.com/x/REG_IND{ddmmyy}.csv")
+    assert arch.surveillance(date(2026, 11, 27)) == b"a"
+
+
+def test_parse_surveillance_fixture():
+    assert parse_surveillance(_read("REG_IND271126_head.csv")) == {
+        "21STCENMGM",  # ESM
+        "AGSTRA",  # GSM (stage 0)
+        "AAATECH",  # Long Term ASM
+        "AGIIL",  # Short Term ASM
+        "ABMINTLLTD",  # ESM
+    }
+
+
+def test_parse_surveillance_tolerates_whitespace_and_ragged_rows():
+    data = b"Symbol , GSM , ESM \n a ,100,100,extra\nB, 3 ,100\nC,,\n"
+    assert parse_surveillance(data) == {"B"}
+
+
+def test_parse_surveillance_missing_columns_raises():
+    with pytest.raises(ValueError):
+        parse_surveillance(b"Symbol,Other\nA,1\n")
 
 
 def test_probe_cli(monkeypatch):
@@ -155,15 +185,16 @@ def test_probe_cli(monkeypatch):
         def industry_list(self):
             return _read("ind_niftytotalmarket_list_head.csv")
 
-        def surveillance(self):
-            return None
+        def surveillance(self, d):
+            return _read("REG_IND271126_head.csv")
 
     monkeypatch.setattr(cli, "NseArchive", Fake)
     res = CliRunner().invoke(cli.main, ["probe", "--date", "2026-11-27"])
     assert res.exit_code == 0, res.output
     assert "bhavcopy 200" in res.output
     assert "index_close 404" in res.output
-    assert "surveillance not configured" in res.output
+    assert "surveillance 200" in res.output
+    assert res.output.strip().splitlines()[-1].endswith(" 5")
 
     class NoBhav(Fake):
         def bhavcopy(self, d):

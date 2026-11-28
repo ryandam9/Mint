@@ -19,6 +19,7 @@ from mint.nse import (
     parse_bhavcopy,
     parse_index_close,
     parse_industry_list,
+    parse_surveillance,
 )
 
 
@@ -60,10 +61,7 @@ def probe(date_: datetime | None) -> None:
     click.echo(bhav_line)
     click.echo(_probe_one("index_close", lambda: nse.index_close(d), parse_index_close)[0])
     click.echo(_probe_one("industry_list", nse.industry_list, parse_industry_list)[0])
-    if cfg.run.surveillance_url:
-        click.echo(_probe_one("surveillance", nse.surveillance, lambda b: b.splitlines())[0])
-    else:
-        click.echo("surveillance not configured")
+    click.echo(_probe_one("surveillance", lambda: nse.surveillance(d), parse_surveillance)[0])
     sys.exit(0 if bhav_ok else 2)
 
 

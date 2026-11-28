@@ -4,7 +4,6 @@ holdings → report → snapshot → email → pointer (spec §4, §6.2, §9.1).
 from __future__ import annotations
 
 import dataclasses
-import io
 import logging
 import os
 from collections.abc import Callable
@@ -31,7 +30,6 @@ from mint.inputs import (
     GithubFiles,
     adjust_lots,
     aggregate,
-    decode_text,
     fetch_input,
     parse_holdings,
 )
@@ -42,6 +40,7 @@ from mint.nse import (
     parse_bhavcopy,
     parse_index_close,
     parse_industry_list,
+    parse_surveillance,
 )
 from mint.report import render
 from mint.runs import (
@@ -343,7 +342,7 @@ def _run(
             "weak-vs-market compares with the industry only"
         )
     industries = _industries(deps.archive, store, warnings, write_ok)
-    surveillance = _surveillance(deps.archive, store, warnings, write_ok)
+    surveillance = _surveillance(deps.archive, store, warnings, write_ok, as_of, cal)
 
     # 5. Track A
     features = compute_features(history, as_of, industries)
@@ -539,23 +538,21 @@ def _industries(
     return mapping
 
 
-def parse_surveillance(data: bytes) -> set[str]:
-    """Symbols from an ASM/GSM CSV: the first column whose header mentions "symbol"."""
-    df = pd.read_csv(io.StringIO(decode_text(data)), dtype=str, skipinitialspace=True)
-    col = next((c for c in df.columns if "symbol" in str(c).strip().lower()), None)
-    if col is None:
-        raise ValueError("no symbol column")
-    return {s.strip().upper() for s in df[col].dropna() if s.strip()}
-
-
 def _surveillance(
-    archive: NseArchive, store: Store, warnings: list[str], write_cache: bool
+    archive: NseArchive,
+    store: Store,
+    warnings: list[str],
+    write_cache: bool,
+    as_of: date,
+    cal: Calendar,
 ) -> set[str] | None:
-    """ASM/GSM symbols, or None (→ banner) when no list could be checked."""
+    """ASM/GSM/ESM symbols, or None (→ banner) when no list could be checked."""
     try:
-        raw = archive.surveillance()
+        raw = archive.surveillance(as_of)
+        if raw is None:  # not published yet: the previous session's list is close enough
+            raw = archive.surveillance(cal.previous_session(as_of))
         if raw is None:
-            raise NseUnavailable("not configured or not in archive")
+            raise NseUnavailable("not in archive")
         symbols = parse_surveillance(raw)
     except Exception as e:
         log.warning("surveillance list unavailable: %s", e)

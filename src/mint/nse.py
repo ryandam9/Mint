@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import io
 import time
 from collections.abc import Callable
@@ -80,11 +81,10 @@ class NseArchive:
     def industry_list(self) -> bytes | None:
         return self._get(f"{self._base_url}/content/indices/ind_niftytotalmarket_list.csv")
 
-    def surveillance(self) -> bytes | None:
-        # Correct ASM/GSM URL not yet known (Task 12): only fetch when configured.
-        if not self._surveillance_url:
-            return None
-        return self._get(self._surveillance_url)
+    def surveillance(self, d: date) -> bytes | None:
+        """Daily REG_IND file (GSM/ASM/ESM flags); ``surveillance_url`` may override it."""
+        template = self._surveillance_url or f"{self._base_url}/content/cm/REG_IND{{ddmmyy}}.csv"
+        return self._get(template.replace("{ddmmyy}", f"{d:%d%m%y}"))
 
 
 _BHAV_COLS = {
@@ -139,3 +139,39 @@ def parse_index_close(data: bytes) -> pd.DataFrame:
 def parse_industry_list(data: bytes) -> dict[str, str]:
     df = _read_csv(data)
     return dict(zip(df["Symbol"], df["Industry"], strict=True))
+
+
+# Header names of the measures that exclude a stock; value 100 = not under the measure.
+_SURVEILLANCE_COLS = (
+    "gsm",
+    "long_term_additional_surveillance_measure",
+    "short_term_additional_surveillance_measure",
+    "esm",
+)
+
+
+def parse_surveillance(data: bytes) -> set[str]:
+    """Symbols under GSM, Long/Short Term ASM or ESM in a REG_IND file.
+
+    Raises ValueError when the file has no Symbol column or none of the measure columns.
+    """
+    from mint.inputs import decode_text  # local: inputs -> history -> nse cycle
+
+    rows = csv.reader(io.StringIO(decode_text(data)))
+    header = next(rows, None)
+    if header is None:
+        raise ValueError("empty surveillance file")
+    names = [h.strip().lower() for h in header]
+    if "symbol" not in names:
+        raise ValueError("no Symbol column")
+    sym = names.index("symbol")
+    cols = [i for i, n in enumerate(names) if n.startswith(_SURVEILLANCE_COLS)]
+    if not cols:
+        raise ValueError("no GSM/ASM/ESM columns")
+    out: set[str] = set()
+    for row in rows:  # rows may be longer or shorter than the header
+        if len(row) <= sym or not row[sym].strip():
+            continue
+        if any(i < len(row) and row[i].strip() not in ("", "100") for i in cols):
+            out.add(row[sym].strip().upper())
+    return out

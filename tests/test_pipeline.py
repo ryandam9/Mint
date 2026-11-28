@@ -447,14 +447,44 @@ def test_optional_sources_become_warnings(env, results):
     assert "index" in w.lower() and "industry list" in w
 
 
+def _reg(*flagged: str) -> bytes:
+    rows = [
+        "Symbol,GSM,Long_Term_Additional_Surveillance_Measure (Long Term ASM),"
+        "Short_Term_Additional_Surveillance_Measure (Short Term ASM),ESM"
+    ]
+    rows += [f"{s},100,1,100,100" for s in flagged]
+    rows += ["CLEAN,100,100,100,100"]
+    return "\n".join(rows).encode()
+
+
 def test_surveillance_list_applied(env, results):
-    env.archive.surveillance_bytes = (
-        b"Symbol,Stage\n" + "\n".join(f"{s},ASM" for s in ["ALPHA", "BRAVO"]).encode()
-    )
+    env.archive.surveillance_bytes = _reg("ALPHA", "BRAVO")
     assert env.run(D1) == 0
     r = results[-1]
     assert SURVEILLANCE_BANNER not in r.warnings
     assert not {"ALPHA", "BRAVO"} & {i.symbol for i in r.top_setups}
+    assert ("surveillance", D1) in env.archive.calls
+
+
+def test_surveillance_falls_back_to_previous_session_file(env, results):
+    env.archive.surveillance_by_date = {D1: _reg("ALPHA", "BRAVO")}
+    assert env.run(D2) == 0
+    r = results[-1]
+    assert [c for c in env.archive.calls if c[0] == "surveillance"] == [
+        ("surveillance", D2),
+        ("surveillance", D1),
+    ]
+    assert SURVEILLANCE_BANNER not in r.warnings
+    assert not {"ALPHA", "BRAVO"} & {i.symbol for i in r.top_setups}
+
+
+def test_surveillance_falls_back_to_cache_then_banner(env, results):
+    env.archive.surveillance_bytes = _reg("ALPHA")
+    assert env.run(D1) == 0
+    env.archive.surveillance_bytes = None
+    assert env.run(D2) == 0
+    assert any("previous copy" in w for w in results[-1].warnings)
+    assert SURVEILLANCE_BANNER not in results[-1].warnings
 
 
 def test_bad_holdings_row_reported_not_fatal(env, results):

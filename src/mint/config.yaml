@@ -40,7 +40,7 @@ run:
   poll_interval_minutes: 15
   poll_until_ist: "21:30"
   hard_deadline_ist: "23:00"
-  surveillance_url: null   # ASM/GSM list URL on nsearchives; set in Task 12
+  surveillance_url: null   # optional override of the REG_IND URL; may contain {ddmmyy}
   http_timeout_s: 30
 history:
   min_factor_dev: 0.02              # prev_close vs stored close mismatch below this is ignored

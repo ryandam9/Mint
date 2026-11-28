@@ -108,6 +108,7 @@ class FakeArchive:
     index_error: bool = False
     industry_error: bool = False
     surveillance_bytes: bytes | None = None
+    surveillance_by_date: dict[date, bytes] = field(default_factory=dict)
     calls: list[tuple[str, date | None]] = field(default_factory=list)
 
     def bhavcopy(self, d: date) -> bytes | None:
@@ -130,9 +131,9 @@ class FakeArchive:
             raise NseUnavailable("industry host down")
         return self.market.industry_list()
 
-    def surveillance(self) -> bytes | None:
-        self.calls.append(("surveillance", None))
-        return self.surveillance_bytes
+    def surveillance(self, d: date) -> bytes | None:
+        self.calls.append(("surveillance", d))
+        return self.surveillance_by_date.get(d, self.surveillance_bytes)
 
 
 class Clock:
