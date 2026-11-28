@@ -19,6 +19,7 @@ from mint.runs import (
     base_snapshot,
     force_unlock,
     load_snapshot,
+    prune_snapshots,
     publish_pointer,
     read_email_record,
     read_pointer,
@@ -173,3 +174,73 @@ def test_watchdog_cancel():
     t.cancel()
     t.join(1)
     assert codes == []
+
+
+# --- snapshot pruning and missing snapshots --------------------------------------------------
+
+
+def _snap_dates(n):
+    return [date(2026, 10, 1) + timedelta(days=i) for i in range(n)]
+
+
+def _write_snaps(s, dates, run_ids=("r1",)):
+    prefixes = []
+    for d in dates:
+        for rid in run_ids:
+            p = snapshot_prefix(d, rid)
+            write_snapshot(s, p, Snapshot(empty_history(), [], empty_index_history(), None))
+            prefixes.append(p)
+    return prefixes
+
+
+def _kept_prefixes(s):
+    return sorted({k.rsplit("/", 1)[0] + "/" for k in s.list_keys("snapshots/")})
+
+
+def test_prune_keeps_newest_ten_dates_current_and_previous(tmp_path):
+    s = LocalStore(tmp_path)
+    dates = _snap_dates(15)
+    _write_snaps(s, dates, run_ids=("r1", "r2"))
+    cur = snapshot_prefix(dates[-1], "r2")
+    prev = snapshot_prefix(dates[-2], "r1")
+    deleted = prune_snapshots(s, Pointer(dates[-1], cur, dates[-2], prev), keep_dates=10)
+    kept = _kept_prefixes(s)
+    assert {p.split("/")[1] for p in kept} == {d.isoformat() for d in dates[-10:]}
+    assert len(kept) == 20  # both runs of each kept date survive
+    assert deleted == 5 * 2 * 3  # 5 dates x 2 runs x 3 parquet files
+
+
+def test_prune_never_deletes_current_or_previous_even_if_old(tmp_path):
+    """A backfill far older than the 10 newest dates (or a clock jump) is still kept."""
+    s = LocalStore(tmp_path)
+    old = date(2026, 1, 5)
+    old_prefix = _write_snaps(s, [old], run_ids=("backfill",))[0]
+    _write_snaps(s, _snap_dates(12))
+    cur = snapshot_prefix(_snap_dates(12)[-1], "r1")
+    prune_snapshots(s, Pointer(_snap_dates(12)[-1], cur, old, old_prefix), keep_dates=10)
+    kept = _kept_prefixes(s)
+    assert old_prefix in kept and cur in kept
+    assert len(kept) == 11
+
+
+def test_prune_with_few_snapshots_deletes_nothing(tmp_path):
+    s = LocalStore(tmp_path)
+    ps = _write_snaps(s, _snap_dates(3))
+    assert prune_snapshots(s, Pointer(_snap_dates(3)[-1], ps[-1], None, None)) == 0
+    assert len(_kept_prefixes(s)) == 3
+
+
+def test_prune_ignores_unexpected_keys(tmp_path):
+    s = LocalStore(tmp_path)
+    ps = _write_snaps(s, _snap_dates(12))
+    s.write_bytes("snapshots/README", b"x")
+    s.write_bytes("snapshots/not-a-date/r/x", b"x")
+    prune_snapshots(s, Pointer(_snap_dates(12)[-1], ps[-1], None, None), keep_dates=10)
+    assert s.read_bytes("snapshots/README") == b"x"
+    assert s.read_bytes("snapshots/not-a-date/r/x") == b"x"
+
+
+def test_load_snapshot_missing_history_raises(tmp_path):
+    s = LocalStore(tmp_path)
+    with pytest.raises(FileNotFoundError, match="snapshot missing: snapshots/2026-11-27/r1/"):
+        load_snapshot(s, "snapshots/2026-11-27/r1/")

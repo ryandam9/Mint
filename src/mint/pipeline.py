@@ -52,6 +52,7 @@ from mint.runs import (
     diagnostic_base,
     load_snapshot,
     new_run_id,
+    prune_snapshots,
     publish_pointer,
     read_email_record,
     read_lock,
@@ -84,6 +85,7 @@ SURVEILLANCE_CACHE = "ref/surveillance.csv"
 CONFIG_FILE = "config.yaml"
 DIAGNOSTIC_PREFIX = "[DIAGNOSTIC] "
 MAX_ISSUE_SYMBOLS = 5
+KEEP_SNAPSHOT_DATES = 10  # snapshot dates kept by pruning (plus current and previous)
 
 
 @dataclass
@@ -227,7 +229,13 @@ def run_daily(as_of: date, deps: Deps, base_cfg: Config, opts: RunOptions | None
             try:
                 release_lock(deps.store, as_of)
             except Exception:
-                log.exception("could not release the lock for %s", as_of)
+                log.exception(
+                    "could not release the lock for %s: a rerun for this date will exit as "
+                    "'lock held' until it is removed with `mint run --date %s --write "
+                    "--force-unlock`",
+                    as_of,
+                    as_of,
+                )
         watchdog.cancel()
 
 
@@ -414,9 +422,24 @@ def _run(
     if not publish_pointer(store, Pointer(as_of, prefix, base_date, base_prefix), etag):
         log.error("concurrent update of current.json: snapshot %s not published", prefix)
         return 1
-    store.write_bytes(f"reports/{as_of.isoformat()}.html", html.encode("utf-8"), "text/html")
-    write_calendar(store, cal)
     log.info("published %s; subject: %s", prefix, subject)
+    # Everything below is best-effort: the run's result is already published.
+    try:
+        store.write_bytes(f"reports/{as_of.isoformat()}.html", html.encode("utf-8"), "text/html")
+    except Exception as e:
+        log.warning("could not archive the report for %s: %s", as_of, e)
+    try:
+        write_calendar(store, cal)
+    except Exception as e:
+        log.warning("could not write the calendar (missed-report check uses the old one): %s", e)
+    try:
+        n = prune_snapshots(
+            store, Pointer(as_of, prefix, base_date, base_prefix), KEEP_SNAPSHOT_DATES
+        )
+        if n:
+            log.info("pruned %d old snapshot object(s)", n)
+    except Exception as e:
+        log.warning("could not prune old snapshots: %s", e)
     return 0
 
 

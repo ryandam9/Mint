@@ -47,6 +47,8 @@ class Store(Protocol):
 
     def delete(self, key: str) -> None: ...
 
+    def list_keys(self, prefix: str) -> list[str]: ...
+
 
 def _etag(data: bytes) -> str:
     return hashlib.md5(data, usedforsecurity=False).hexdigest()
@@ -120,7 +122,29 @@ class LocalStore:
         return True
 
     def delete(self, key: str) -> None:
-        self._path(key).unlink(missing_ok=True)
+        p = self._path(key)
+        p.unlink(missing_ok=True)
+        # drop now-empty parent directories, like S3 "folders" that vanish with their keys
+        for parent in p.parents:
+            if parent == self._root or self._root not in parent.parents:
+                break
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+
+    def list_keys(self, prefix: str) -> list[str]:
+        """Sorted keys starting with ``prefix`` (dotfiles such as temp files excluded)."""
+        if not self._root.is_dir():
+            return []
+        keys = []
+        for p in self._root.rglob("*"):
+            if not p.is_file() or p.name.startswith("."):
+                continue
+            key = p.relative_to(self._root).as_posix()
+            if key.startswith(prefix):
+                keys.append(key)
+        return sorted(keys)
 
 
 class S3Store:
@@ -182,3 +206,12 @@ class S3Store:
 
     def delete(self, key: str) -> None:
         self._client.delete_object(Bucket=self._bucket, Key=key)
+
+    def list_keys(self, prefix: str) -> list[str]:
+        keys: list[str] = []
+        pages = self._client.get_paginator("list_objects_v2").paginate(
+            Bucket=self._bucket, Prefix=prefix
+        )
+        for page in pages:
+            keys.extend(obj["Key"] for obj in page.get("Contents", []))
+        return sorted(keys)

@@ -155,7 +155,7 @@ def run(
 
     from mint import notify, pipeline
     from mint.inputs import GithubFiles
-    from mint.runs import force_unlock as remove_lock
+    from mint import runs
     from mint.store import LocalStore, S3Store
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -194,7 +194,11 @@ def run(
         click.echo("--force-unlock is refused for a read-only diagnostic run (add --write)")
         sys.exit(1)
     if force_unlock:
-        removed = remove_lock(store, d)
+        try:
+            removed = runs.force_unlock(store, d)
+        except Exception as e:  # e.g. AccessDenied: report cleanly, do not run
+            click.echo(f"could not remove the lock for {d}: {e}")
+            sys.exit(1)
         click.echo(f"removed stale lock for {d}" if removed else f"no lock for {d}")
 
     cfg = default_config()

@@ -74,3 +74,29 @@ def test_s3_store_default_client_has_timeouts(monkeypatch):
     cfg = S3Store("mint-test-b")._client.meta.config
     assert cfg.connect_timeout == 30 and cfg.read_timeout == 30
     assert cfg.retries["total_max_attempts"] == 3  # botocore: max_attempts=2 retries + 1
+
+
+def _check_listing(s):
+    assert s.list_keys("snapshots/") == []
+    for k in ("snapshots/2026-11-25/a/h.parquet", "snapshots/2026-11-26/b/h.parquet", "x/y"):
+        s.write_bytes(k, b"1")
+    assert s.list_keys("snapshots/") == [
+        "snapshots/2026-11-25/a/h.parquet",
+        "snapshots/2026-11-26/b/h.parquet",
+    ]
+
+
+def test_local_store_list_keys(tmp_path):
+    s = LocalStore(tmp_path)
+    _check_listing(s)
+    (tmp_path / "snapshots" / "2026-11-25" / "a" / ".tmp").write_bytes(b"")
+    assert len(s.list_keys("snapshots/")) == 2  # dotfiles (temp files) are not keys
+
+
+@mock_aws
+def test_s3_store_list_keys_paginates():
+    s = S3Store("mint-test-b", client=_bucket())
+    _check_listing(s)
+    for i in range(1005):
+        s.write_bytes(f"many/{i:05d}", b"")
+    assert len(s.list_keys("many/")) == 1005

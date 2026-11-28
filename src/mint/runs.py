@@ -12,6 +12,10 @@ Store layout::
                                  backfill-only bootstrap for the same date, previous_date may
                                  equal date, with previous_prefix the backfill snapshot)
     ref/calendar.json            Calendar.to_json()
+
+Old snapshots are pruned by the run itself (``prune_snapshots``) after a successful pointer
+switch — never by an S3 lifecycle rule, which could delete the snapshot ``current.json``
+points at after a pause of more than its expiry.
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ import pandas as pd
 
 from mint.calendar import Calendar
 from mint.history import (
+    HISTORY_FILE,
     Adjustment,
     load_adjustments,
     load_history,
@@ -48,6 +53,8 @@ CALENDAR_KEY = "ref/calendar.json"
 HOLDING_STATE_FILE = "holding_state.json"
 BACKFILL_RUN_ID = "backfill"
 JSON = "application/json"
+SNAPSHOTS_ROOT = "snapshots/"
+KEEP_SNAPSHOT_DATES = 10
 
 
 def lock_key(as_of: date) -> str:
@@ -217,6 +224,12 @@ def write_snapshot(store: Store, prefix: str, snap: Snapshot) -> None:
 
 
 def load_snapshot(store: Store, prefix: str) -> Snapshot:
+    """Load a snapshot; a missing ``history.parquet`` raises (never silently empty)."""
+    if store.read_bytes(prefix + HISTORY_FILE) is None:
+        raise FileNotFoundError(
+            f"snapshot missing: {prefix} (history.parquet not found) — restore it from S3 "
+            "object versions or rerun `mint backfill`"
+        )
     raw = store.read_bytes(prefix + HOLDING_STATE_FILE)
     state = None if raw is None else HoldingState.from_json(raw.decode("utf-8"))
     return Snapshot(
@@ -241,6 +254,39 @@ def write_backfill_snapshot(
     if not publish_pointer(store, Pointer(end, prefix, None, None), etag):
         raise RuntimeError("current.json changed during backfill (concurrent update)")
     return prefix
+
+
+def prune_snapshots(
+    store: Store, pointer: Pointer, keep_dates: int = KEEP_SNAPSHOT_DATES
+) -> int:
+    """Delete snapshots older than the ``keep_dates`` newest snapshot dates; returns the
+    number of objects deleted.
+
+    Every run of a kept date survives, and the pointer's current and previous prefixes are
+    never deleted whatever their age. Keys that are not ``snapshots/{YYYY-MM-DD}/{run}/…``
+    are left alone. Call only after a successful ``publish_pointer``.
+    """
+    protected = {pointer.prefix, pointer.previous_prefix}
+    by_date: dict[date, list[tuple[str, str]]] = {}  # date -> [(key, run prefix)]
+    for key in store.list_keys(SNAPSHOTS_ROOT):
+        parts = key[len(SNAPSHOTS_ROOT) :].split("/")
+        if len(parts) < 3:
+            continue
+        try:
+            d = date.fromisoformat(parts[0])
+        except ValueError:
+            continue
+        by_date.setdefault(d, []).append((key, f"{SNAPSHOTS_ROOT}{parts[0]}/{parts[1]}/"))
+    keep = set(sorted(by_date, reverse=True)[:keep_dates])
+    deleted = 0
+    for d, entries in sorted(by_date.items()):
+        if d in keep:
+            continue
+        for key, run_prefix in entries:
+            if run_prefix not in protected:
+                store.delete(key)
+                deleted += 1
+    return deleted
 
 
 # --- email record ---------------------------------------------------------------------------

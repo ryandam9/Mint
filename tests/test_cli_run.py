@@ -154,3 +154,21 @@ def test_cli_archive_follows_loaded_config(calls, tmp_path):
 
     arch = deps.archive_factory(load_config("run:\n  surveillance_url: https://x.test/a.csv\n"))
     assert arch._surveillance_url == "https://x.test/a.csv"
+
+
+def test_force_unlock_error_is_clean(calls, tmp_path, monkeypatch):
+    from botocore.exceptions import ClientError
+
+    import mint.runs
+
+    def denied(store, d):
+        raise ClientError({"Error": {"Code": "AccessDenied", "Message": "no"}}, "DeleteObject")
+
+    monkeypatch.setattr(mint.runs, "force_unlock", denied)
+    r = CliRunner().invoke(
+        main, ["run", "--local-store", str(tmp_path), "--no-email", "--force-unlock"]
+    )
+    assert r.exit_code == 1
+    assert r.exception is None or isinstance(r.exception, SystemExit)
+    assert "could not remove the lock" in r.output and "AccessDenied" in r.output
+    assert calls == []

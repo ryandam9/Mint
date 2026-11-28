@@ -49,18 +49,7 @@ resource "aws_s3_bucket_lifecycle_configuration" "data" {
     }
   }
 
-  # The `current` pointer always references a recent snapshot, so old ones
-  # are safe to drop.
-  rule {
-    id     = "expire-old-snapshots"
-    status = "Enabled"
-
-    filter {
-      prefix = "snapshots/"
-    }
-
-    expiration {
-      days = 14
-    }
-  }
+  # No expiry rule for snapshots/: an age-based rule could delete the snapshot
+  # current.json points at (paused schedule, long NSE outage). The pipeline
+  # prunes old snapshots itself after each successful publish.
 }

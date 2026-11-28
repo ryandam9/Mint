@@ -672,3 +672,85 @@ def test_production_run_behind_pointer_still_errors(env):
     _publish_three(env)
     assert env.run(D1) == 1
     assert read_pointer(env.store)[0].date == D3
+
+
+# --- lock release, snapshot pruning, post-pointer writes ------------------------------------
+
+
+class FailingDelete:
+    """Store wrapper whose deletes fail (e.g. IAM without s3:DeleteObject)."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def delete(self, key):
+        raise PermissionError(f"AccessDenied: {key}")
+
+
+def test_release_lock_failure_logged_as_error(env, caplog):
+    with caplog.at_level("INFO", logger="mint.pipeline"):
+        assert env.run(D1, store=FailingDelete(env.store)) == 0
+    errs = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert any("could not release the lock" in r.getMessage() for r in errs)
+    assert any("--force-unlock" in r.getMessage() for r in errs)
+
+
+def _snapshot_dates(root):
+    return sorted(p.name for p in (root / "snapshots").iterdir())
+
+
+def test_old_snapshots_pruned_after_publish(env, monkeypatch):
+    monkeypatch.setattr(pipeline, "KEEP_SNAPSHOT_DATES", 2)
+    _publish_three(env)
+    ptr, _ = read_pointer(env.store)
+    # newest 2 dates (D2, D3) kept; the backfill and D1 are older and not current/previous
+    assert _snapshot_dates(env.root) == [str(D2), str(D3)]
+    assert ptr.previous_prefix.startswith(f"snapshots/{D2}/")
+
+
+def test_prune_failure_is_a_warning_not_a_failure(env, monkeypatch, caplog):
+    monkeypatch.setattr(pipeline, "KEEP_SNAPSHOT_DATES", 1)
+    assert env.run(D1) == 0
+    with caplog.at_level("WARNING", logger="mint.pipeline"):
+        assert env.run(D2, store=FailingDelete(env.store)) == 0
+    assert read_pointer(env.store)[0].date == D2
+    assert "could not prune old snapshots" in caplog.text
+
+
+def test_diagnostic_run_does_not_prune(env, monkeypatch):
+    monkeypatch.setattr(pipeline, "KEEP_SNAPSHOT_DATES", 1)
+    monkeypatch.setattr(pipeline, "prune_snapshots", lambda *a, **k: pytest.fail("pruned"))
+    clock = Clock(at_ist(D3, 10))
+    assert env.run(D1, opts=RunOptions(diagnostic=True), clock=clock) == 0
+
+
+def test_missing_base_snapshot_fails_clearly(env, caplog):
+    ptr, _ = read_pointer(env.store)
+    (env.root / ptr.prefix / "history.parquet").unlink()
+    with caplog.at_level("ERROR", logger="mint.pipeline"):
+        assert env.run(D1) == 1
+    assert f"snapshot missing: {ptr.prefix}" in caplog.text
+
+
+class FailingReportWrite:
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def write_bytes(self, key, data, content_type="application/octet-stream"):
+        if key.startswith("reports/") or key == "ref/calendar.json":
+            raise OSError("throttled")
+        return self._inner.write_bytes(key, data, content_type)
+
+
+def test_report_archive_and_calendar_writes_are_best_effort(env, caplog):
+    with caplog.at_level("WARNING", logger="mint.pipeline"):
+        assert env.run(D1, store=FailingReportWrite(env.store)) == 0
+    assert read_pointer(env.store)[0].date == D1
+    assert "could not archive the report" in caplog.text
+    assert "could not write the calendar" in caplog.text
