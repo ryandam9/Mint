@@ -2,13 +2,13 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Every NSE trading day at 19:00 IST, a Fargate task in Sydney downloads NSE's end-of-day file, screens the whole market, checks the owner's holdings, and emails an HTML report via SES.
+**Goal:** Every NSE session day at 19:00 IST, a Fargate task in Sydney downloads NSE's end-of-day file, screens the whole market, checks the owner's holdings, and emails an HTML report via SES.
 
 **Architecture:** One Python package (`mint`) run as a single container command (`mint run`). Pure, tested functions for parsing, history, indicators, screening and holding verdicts; thin adapters for NSE archives, GitHub (owner inputs), S3 (state) and SES (email). Terraform in `infra/` provisions a self-contained AWS stack in `ap-southeast-2` with no NAT Gateway.
 
 **Tech Stack:** Python 3.12, pandas, pyarrow, httpx, PyYAML, Jinja2, boto3, click; pytest, moto, ruff; Docker (linux/amd64); Terraform ≥ 1.11 with AWS provider.
 
-**Spec:** `docs/superpowers/specs/2026-11-28-nse-stock-advisor-design.md`
+**Spec:** `docs/superpowers/specs/2026-11-28-nse-stock-advisor-design.md` (revised after the review in `docs/superpowers/reviews/2026-11-28-nse-daily-pipeline-review.md`; spec §6.1, §6.2, §7.4 stop rules, §9 alerts and §9.1 run safety are binding here)
 
 **Scope of this plan.** The spec is delivered in three plans, each shippable:
 - **Plan 1 (this):** AWS stack, NSE data, price history, Track A (§7.1–7.4), holdings verdicts, email report, failure alerts.
@@ -17,10 +17,12 @@
 
 ## Global Constraints
 
-- AWS region `ap-southeast-2`; schedule `cron(0 19 ? * MON-FRI *)` in `Asia/Kolkata`.
+- AWS region `ap-southeast-2`; schedule `cron(0 19 * * ? *)` (every day) in `Asia/Kolkata`; the app decides whether it is a session.
 - **No NAT Gateway**, no EFS, no load balancer, no Secrets Manager. Secrets in SSM Parameter Store SecureString.
 - Mint is self-contained: nothing references `ryandam9/stocks-public` resources. Patterns may be copied.
-- Personal use only; repo stays private. Never commit real holdings, account IDs, domains or emails (they go in gitignored `infra/terraform.tfvars`).
+- Personal use only. Committed sample inputs are synthetic; real holdings only after the repo is verified private (Task 12). Never commit account IDs, domains or emails (they go in gitignored `infra/terraform.tfvars`).
+- Every network call has a 30 s timeout; a watchdog kills the process at `hard_deadline_ist`.
+- Production state changes only through the run protocol in Task 11 (lock → snapshot → pointer); nothing else writes `current.json`.
 - Every source except the bhavcopy is optional; failures become report warnings, never crashes.
 - Invalid owner input rows are reported in the email, never crash the run.
 - Track A is deterministic: same inputs → same output.
@@ -30,10 +32,10 @@
 
 ## Review Focus
 
-1. **Split/bonus after the owner bought** — history is adjusted but the owner's `buy_price` is raw; without adjustment a 1:2 split shows −50% and a false EXIT. Expected: buy price, stop and quantity are adjusted by the cumulative factor since `buy_date`. *(Test in Task 7.)*
+1. **Split/bonus after the owner bought** — history is adjusted but the owner's `buy_price` is raw; without adjustment a 1:2 split shows −50% and a false EXIT. Expected: confirmed share-count changes adjust buy price, stop and quantity; unexplained adjustments mark the holding CHECK, never EXIT. *(Tests in Tasks 5, 7, 8.)*
 2. **Holding with no row today** (typo, suspended, delisted, symbol change) — expected: listed under holdings as "no price today — check symbol", run continues. *(Test in Task 8.)*
 3. **Holding with short history** (new listing, < 14 days, ATR undefined) — expected: verdict from the signals that can be computed; stop = owner stop, else `buy_price × (1 − max_loss_pct)`. *(Test in Task 8.)*
-4. **Same day run twice** (manual retry) — expected: history has no duplicate rows, state/report overwritten, not doubled. *(Test in Task 5 and Task 11.)*
+4. **Same day run twice, or two runs at once** — expected: no duplicate rows, one email (unless the first send was ambiguous), verdict changes compared with the previous session, a crash mid-run leaves the previous snapshot in force. *(Tests in Task 5 and Task 11.)*
 5. **`holdings.csv` edited on a phone** — BOM, CRLF, trailing blank lines, header-only, extra spaces, lowercase symbols. Expected: parses cleanly; empty file = no holdings section, not an error. *(Test in Task 7.)*
 
 ---
@@ -49,7 +51,7 @@ Dockerfile, .dockerignore
 scripts/deploy.sh              build linux/amd64 image, push to ECR, print tag
 src/mint/
   config.py                    Config dataclasses + load_config()
-  calendar.py                  trading-day helpers (holidays from config)
+  calendar.py                  session calendar (holidays + extra_sessions from config)
   models.py                    shared dataclasses (Lot, Position, Signal, HoldingVerdict, BuyIdea, ...)
   nse.py                       NseArchive HTTP client + parsers for bhavcopy / index / industry list
   store.py                     Store protocol, LocalStore, S3Store
@@ -59,13 +61,15 @@ src/mint/
   screen.py                    universe filter, buy-setup score, trade levels, unusual scan, market overview
   inputs.py                    holdings parsing/aggregation, GitHub fetch with S3 fallback
   holdings.py                  holding signals + verdicts
-  state.py                     previous-run state (verdicts) in S3
+  state.py                     holding state (verdicts, ratcheted stops) carried between sessions
   report.py + templates/report.html.j2   subject, HTML, text
   notify.py                    SES send
-  pipeline.py                  run_daily orchestration, polling, deadline
+  runs.py                      lock, snapshot pointer, email record (run safety protocol)
+  pipeline.py                  run_daily orchestration, polling, watchdog
   cli.py                       `mint run | backfill | probe`
 tests/                         one test module per src module + fixtures/
 infra/                         Terraform (bootstrap/ for state bucket, root module for stack)
+infra/lambda/check_delivery.py missed-report check (stdlib + boto3 only)
 ```
 
 ---
@@ -80,7 +84,7 @@ infra/                         Terraform (bootstrap/ for state bucket, root modu
 - Produces:
   - `load_config(text: str) -> Config`; `Config` frozen dataclass with sections `universe: UniverseConfig`, `scoring: ScoringConfig`, `unusual: UnusualConfig`, `holdings: HoldingsConfig`, `run: RunConfig`, `holidays: frozenset[date]`. Field names = the keys in `config.yaml` below.
   - `default_config() -> Config` (loads the packaged `config.yaml`, shipped as package data).
-  - `is_trading_day(d: date, holidays: frozenset[date]) -> bool`; `previous_trading_day(d: date, holidays) -> date`.
+  - `Calendar(holidays: frozenset[date], extra_sessions: frozenset[date])` with `is_session(d) -> bool` (weekday not in holidays, or in extra_sessions), `previous_session(d) -> date`, `sessions_between(start, end) -> list[date]`, `has_year(y: int) -> bool` (any holiday listed for that year), `to_json() -> str` (for the check Lambda).
 
 `config.yaml` (spec §7 defaults; weights are this plan's starting call):
 
@@ -128,17 +132,20 @@ run:
   poll_until_ist: "21:30"
   hard_deadline_ist: "23:00"
   surveillance_url: null   # ASM/GSM list URL on nsearchives; set in Task 12
-holidays: []   # NSE trading holidays, YYYY-MM-DD; owner updates yearly
+  http_timeout_s: 30
+holidays: []        # NSE trading holidays, YYYY-MM-DD; owner updates yearly from NSE circulars
+extra_sessions: []  # special sessions (e.g. Saturday sessions, Muhurat trading)
 ```
 
-`holdings.csv` = header only: `symbol,buy_date,buy_price,quantity,stop_loss,notes`.
+`holdings.csv` = header only: `symbol,buy_date,buy_price,quantity,stop_loss,notes` (synthetic examples live only in `tests/fixtures/`).
 
 - [ ] **Step 1: Write failing tests**
   - `test_default_config_loads`: `default_config().universe.min_avg_turnover_lacs == 200`, `.scoring.weights["trend"] == 30`, `sum(weights.values()) == 100`.
   - `test_override_partial`: `load_config("holdings:\n  max_loss_pct: 5\n").holdings.max_loss_pct == 5` and every other field equals the default (overrides merge over defaults).
   - `test_unknown_key_rejected`: `load_config("holdings:\n  max_loss: 5\n")` raises `ValueError` naming `holdings.max_loss`.
   - `test_holidays_parsed`: `holidays: [2026-12-25]` → `date(2026,12,25) in cfg.holidays`.
-  - `test_trading_days`: Sat 2026-11-28 not trading; Fri 2026-11-27 trading; with holiday 2026-11-27, `previous_trading_day(date(2026,11,30), {2026-11-27}) == date(2026,11,26)`.
+  - `test_sessions`: Sat 2026-11-28 not a session; Fri 2026-11-27 is; holiday 2026-11-27 → `previous_session(date(2026,11,30)) == date(2026,11,26)`; `extra_sessions` Sat 2026-11-28 → is a session and `previous_session(date(2026,11,30)) == date(2026,11,28)`.
+  - `test_has_year`: holidays only in 2026 → `has_year(2027) is False`.
 - [ ] **Step 2: Run** `uv run pytest tests/test_config.py tests/test_calendar.py -v` → FAIL (module not found).
 - [ ] **Step 3: Implement** `config.py` (merge user YAML over packaged defaults, reject unknown keys with dotted path) and `calendar.py`. `pyproject.toml`: `requires-python = ">=3.12"`, deps from Tech Stack, `[project.scripts] mint = "mint.cli:main"`, ruff line-length 100. CI workflow: on push/PR → `uv sync`, `uv run ruff check`, `uv run ruff format --check`, `uv run pytest`, then `terraform fmt -check -recursive infra` and `terraform -chdir=infra init -backend=false && terraform -chdir=infra validate` (skip infra steps if `infra/` absent).
 - [ ] **Step 4: Run** tests → PASS; `uv run ruff check` clean.
@@ -156,7 +163,7 @@ Fixtures: the first ~10 data rows of the real files (download once; they are pub
 
 **Interfaces:**
 - Produces:
-  - `class NseArchive(client: httpx.Client | None = None, base_url: str = "https://nsearchives.nseindia.com", min_interval_s: float = 0.3)` with methods returning `bytes | None` (None on 404; raises `NseUnavailable` on other HTTP errors/timeouts after 3 attempts with backoff):
+  - `class NseArchive(client: httpx.Client | None = None, base_url: str = "https://nsearchives.nseindia.com", min_interval_s: float = 0.3)` with methods returning `bytes | None` (None on 404; raises `NseUnavailable` on other HTTP errors/timeouts after 3 attempts with backoff; per-request timeout `http_timeout_s`):
     - `bhavcopy(d: date)` → `/products/content/sec_bhavdata_full_{DDMMYYYY}.csv`
     - `index_close(d: date)` → `/content/indices/ind_close_all_{DDMMYYYY}.csv`
     - `industry_list()` → `/content/indices/ind_niftytotalmarket_list.csv`
@@ -164,7 +171,7 @@ Fixtures: the first ~10 data rows of the real files (download once; they are pub
   - `parse_bhavcopy(data: bytes) -> pd.DataFrame` columns `symbol, series, date, prev_close, open, high, low, close, volume, turnover_lacs, trades, deliv_qty, deliv_pct` (strip whitespace in headers and cells; `-` → NaN; `date` as `datetime64[ns]`).
   - `parse_index_close(data: bytes) -> pd.DataFrame` columns `index_name, date, close, pct_change`.
   - `parse_industry_list(data: bytes) -> dict[str, str]` symbol → industry.
-  - CLI `mint probe [--date D]`: fetches the four resources for the last trading day and prints one line each: `name status bytes seconds rows`. Exit 0 if bhavcopy OK else 2.
+  - CLI `mint probe [--date D]`: fetches the four resources for the last session and prints one line each: `name status bytes seconds rows`. Exit 0 if bhavcopy OK else 2.
 
 - [ ] **Step 1: Write failing tests**
   - `test_parse_bhavcopy_real_header`: fixture parses; `INFY` row has `close == 1151.30`, `deliv_pct == 58.83`, `volume == 10015114`, `series == "EQ"`; the BE row has `deliv_pct` NaN.
@@ -191,12 +198,14 @@ Reference for patterns (copy, don't link): `ryandam9/stocks-public/infra/`.
 - **network.tf:** VPC `10.30.0.0/16`, 2 public subnets in 2 AZs, IGW, route table, **S3 gateway endpoint**, security group with **egress 443 only, no ingress**. No NAT.
 - **ecr.tf:** repo `mint`, scan on push, lifecycle keep last 10 images.
 - **storage.tf:** bucket `var.data_bucket` (created here), versioning on, noncurrent-version expiry 30 days, public access blocked, SSE-S3.
-- **ecs.tf:** cluster `mint`; log group `/ecs/mint` retention 30 days; task definition `mint`: Fargate, `X86_64`, cpu 512, memory 2048, image `${ecr_url}:${var.image_tag}`, command `["run"]`; env `MINT_BUCKET`, `MINT_REGION`, `MINT_EMAIL_FROM` (`Mint <mint@${var.notify_domain}>`), `MINT_EMAIL_TO`, `MINT_GITHUB_REPO` (`ryandam9/Mint`), `MINT_GITHUB_REF` (`master`), `TZ=UTC`; secret `MINT_GITHUB_TOKEN` from SSM `/mint/github_token` (parameter created by the owner by hand — never in Terraform state; `/mint/anthropic_api_key` is added in Plan 3, since a referenced-but-missing parameter stops the task from starting).
+- **ecs.tf:** cluster `mint`; log group `/ecs/mint` retention 30 days; task definition `mint`: Fargate, `X86_64`, cpu 512, memory 2048, image `${ecr_url}:${var.image_tag}`, command `["run"]`; env `MINT_BUCKET`, `MINT_REGION`, `MINT_EMAIL_FROM` (`Mint <mint@${var.notify_domain}>`), `MINT_EMAIL_TO`, `MINT_GITHUB_REPO` (`var.github_repo`), `MINT_GITHUB_REF` (`var.github_ref`), `TZ=UTC`; secret `MINT_GITHUB_TOKEN` from SSM `/mint/github_token` (parameter created by the owner by hand — never in Terraform state; `/mint/anthropic_api_key` is added in Plan 3, since a referenced-but-missing parameter stops the task from starting).
 - **iam.tf:** execution role (ECR pull, logs, `ssm:GetParameters` on `/mint/*`, `kms:Decrypt` for the AWS-managed SSM key); task role (`s3:GetObject/PutObject/ListBucket` on the data bucket, `ses:SendEmail`/`ses:SendRawEmail` on the domain identity); scheduler role (`ecs:RunTask` on the task family, `iam:PassRole` on both task roles).
 - **ses.tf:** domain identity `var.notify_domain` with Easy DKIM, 3 DKIM CNAMEs in Route 53 zone looked up by `var.hosted_zone_name`; email identity for `var.report_email` (sandbox).
-- **schedule.tf:** EventBridge Scheduler `mint-daily`, `cron(0 19 ? * MON-FRI *)`, tz `Asia/Kolkata`, flexible window off, `state = var.schedule_enabled ? "ENABLED" : "DISABLED"` (default **false**), public IP assigned, retry 2, DLQ SQS `mint-scheduler-dlq`.
-- **alerts.tf:** SNS topic `mint-alerts` + email subscription `var.alert_email`; EventBridge rule on `ECS Task State Change` for the cluster with `lastStatus = STOPPED` and `containers.exitCode` anything-but 0 → SNS with input transformer naming task, exit code and stoppedReason; one CloudWatch alarm on the DLQ's `ApproximateNumberOfMessagesVisible > 0` → SNS. (This replaces the spec's report heartbeat: a launch failure lands in the DLQ, a crash or missed data exits non-zero, and a hang is capped by the app's hard deadline — so one alarm covers it.)
-- **variables.tf:** `region` (default `ap-southeast-2`), `data_bucket`, `image_tag`, `notify_domain`, `hosted_zone_name`, `report_email`, `alert_email`, `schedule_enabled` (bool, default false).
+- **schedule.tf:** EventBridge Scheduler `mint-daily`, `cron(0 19 * * ? *)` (every day; the app skips non-sessions), tz `Asia/Kolkata`, flexible window off, `state = var.schedule_enabled ? "ENABLED" : "DISABLED"` (default **false**), public IP assigned, retry 2, DLQ SQS `mint-scheduler-dlq`.
+- **alerts.tf:** SNS topic `mint-alerts` + email subscription `var.alert_email`; EventBridge rule on `ECS Task State Change` for the cluster with `lastStatus = STOPPED` matching **either** `containers.exitCode` anything-but 0 **or** `stopCode = TaskFailedToStart` (no exit code) → SNS with input transformer naming task, exit code, stopCode and stoppedReason; one CloudWatch alarm on the DLQ's `ApproximateNumberOfMessagesVisible > 0` → SNS.
+- **check.tf:** Lambda `mint-check-delivery` (Python 3.12, zip of `infra/lambda/check_delivery.py` via `archive_file`, 128 MB, 30 s), invoked by Scheduler `mint-check` at `cron(30 22 * * ? *)` `Asia/Kolkata`. Role: `s3:GetObject` on `runs/*` and `ref/calendar.json`, `sns:Publish` on `mint-alerts`. `handler(event, context)`: date = today IST; reads `ref/calendar.json` (written by every completed run); missing → treat weekdays as sessions and add "calendar missing" to the alert; on a session day, if `runs/{date}/email.json` is absent or its `status != "accepted"`, publish to SNS `"Mint: no report delivered for {date}"`. Non-session → return quietly. Errors in the Lambda itself → its own `Errors` alarm is **not** added (cost); a failing check shows in its logs.
+- **variables.tf:** `region` (default `ap-southeast-2`), `data_bucket`, `image_tag`, `notify_domain`, `hosted_zone_name`, `report_email`, `alert_email`, `github_repo` (no default), `github_ref` (no default), `schedule_enabled` (bool, default false).
+- **storage.tf** also: lifecycle rule expiring `snapshots/` objects after 14 days (the `current` pointer always references a recent one).
 - **outputs.tf:** ECR URL, cluster name, task family, subnet IDs, SG ID, and a ready-to-paste `aws ecs run-task` command for one-off runs (`probe`, `backfill`).
 
 `Dockerfile`: `python:3.12-slim`, install with uv from lock, `ENTRYPOINT ["mint"]`, non-root user. `scripts/deploy.sh`: `docker build --platform linux/amd64`, tag with `git rev-parse --short HEAD` (refuse dirty tree unless `--allow-dirty`), ECR login, push, print tag.
@@ -207,6 +216,7 @@ Reference for patterns (copy, don't link): `ryandam9/stocks-public/infra/`.
 - [ ] **Step 2: Verify** `terraform fmt -check -recursive infra` and `terraform -chdir=infra init -backend=false && terraform -chdir=infra validate` → `Success! The configuration is valid.`
 - [ ] **Step 3: Verify** `docker build --platform linux/amd64 -t mint:dev .` then `docker run --rm mint:dev probe --date 2026-11-27` → bhavcopy 200 (skip with a note if Docker is unavailable in the build environment; Task 4 repeats it on Fargate).
 - [ ] **Step 4: Verify** `grep -rE '[0-9]{12}|@' infra/*.tf` finds no account IDs or email addresses.
+- [ ] **Step 4b: Test the check Lambda** (`tests/test_check_delivery.py`, moto S3 + SNS, frozen clock): session day with `email.json` status `accepted` → no publish; session day with no record → one publish naming the date; record `sending` → publish; Sunday not in `extra_sessions` → no publish; missing `ref/calendar.json` on a weekday → publish mentioning "calendar missing".
 - [ ] **Step 5: Commit** `feat: Dockerfile, Terraform stack and deploy script`.
 
 ---
@@ -231,24 +241,36 @@ Owner actions (the builder prepares commands; the owner runs them with their AWS
 - Test: `tests/test_store.py`, `tests/test_history.py`
 
 **Interfaces:**
-- Consumes: `NseArchive.bhavcopy`, `parse_bhavcopy`, `previous_trading_day`.
+- Consumes: `NseArchive.bhavcopy`, `NseArchive.index_close`, `parse_bhavcopy`, `parse_index_close`, `Calendar`.
 - Produces:
   - `class Store(Protocol)`: `read_bytes(key: str) -> bytes | None`, `write_bytes(key: str, data: bytes, content_type: str = "application/octet-stream") -> None`. Implementations `LocalStore(root: Path)` and `S3Store(bucket: str, client=None)`.
   - `HISTORY_KEY = "history/prices.parquet"`, `ADJUSTMENTS_KEY = "history/adjustments.parquet"`.
-  - `@dataclass Adjustment(symbol: str, ex_date: date, factor: float)`.
-  - `append_day(history: pd.DataFrame, day: pd.DataFrame, keep_days: int, min_factor_dev: float = 0.02) -> tuple[pd.DataFrame, list[Adjustment]]`.
+  - `@dataclass Adjustment(symbol: str, ex_date: date, factor: float, kind: Literal["share_count", "other"])`; `@dataclass DataIssue(symbol: str, day: date, message: str)`.
+  - `INDEX_HISTORY_KEY`: Nifty 50 closes (`date, close`), appended each run and backfilled with prices; `nifty_return(index_history, as_of, sessions=21) -> float | None` (None when the last value is > 2 sessions older than `as_of`).
+  - `append_day(history: pd.DataFrame, day: pd.DataFrame, keep_days: int, gap_symbols: set[str], min_factor_dev: float = 0.02) -> tuple[pd.DataFrame, list[Adjustment], list[DataIssue]]` — `gap_symbols` = symbols whose comparison spans an unfilled session.
+  - `fill_gaps(history, archive, calendar, upto: date, keep_days) -> tuple[pd.DataFrame, list[Adjustment], list[DataIssue], list[date]]` (last item = sessions that could not be fetched).
   - `load_history(store) -> pd.DataFrame` (empty frame with bhavcopy columns if absent); `save_history(store, df)`; `load_adjustments(store) -> list[Adjustment]`; `save_adjustments(store, list)`.
-  - `backfill(archive: NseArchive, end: date, trading_days: int, holidays) -> tuple[pd.DataFrame, list[Adjustment]]` — walks weekdays backwards, skips 404s, then appends oldest → newest through `append_day`.
+  - `backfill(archive: NseArchive, end: date, trading_days: int, calendar: Calendar) -> tuple[pd.DataFrame, list[Adjustment], pd.DataFrame]` (last = Nifty index history) — walks `calendar` sessions backwards, skips 404s (logged), then appends oldest → newest through `append_day`. The CLI writes the result as the first snapshot + `current.json` (Task 11's `runs.py`; until Task 11 exists, write the three files to `snapshots/{end}/backfill/` and the pointer directly).
   - CLI `mint backfill [--days 400] [--end D] [--local-store PATH]` (default store = S3 from env).
 
-**Adjustment rule (decides correctness for every indicator):** NSE's `PREV_CLOSE` on an ex-date is already adjusted for splits/bonuses. For each symbol in `day`, `factor = day.prev_close / last stored close`. If `abs(factor − 1) > min_factor_dev`, multiply that symbol's stored `open, high, low, close, prev_close` by `factor`, divide `volume` and `deliv_qty` by `factor`, and record an `Adjustment`. (Verified on 2026-11-27 vs 2026-11-26: 0 of 2,783 EQ symbols differed by > 2% on a day with no corporate actions.)
+**Adjustment rule (spec §6.1 — decides correctness for every indicator and for the owner's lots):**
+- Before appending day D, the history must contain every session between its last date and D (`Calendar.sessions_between`). `fill_gaps(history, archive, calendar, upto)` fetches missing sessions oldest → newest; a session the archive can't supply is recorded in `gaps`.
+- For each symbol in `day`: `factor = day.prev_close / last stored close`. If `abs(factor − 1) ≤ min_factor_dev` → nothing. If a gap sits between the symbol's last stored date and D → **no inference**; emit `DataIssue(symbol, D, "price discontinuity across missing session")`.
+- Otherwise `kind = "share_count"` if `factor` is within 1% of one of `SHARE_COUNT_FACTORS = {1/2, 1/5, 1/10, 2/5, 1/3, 2/3, 1/4, 4/5, 2, 5, 10}` (splits, bonuses 1:1/1:2/2:1/3:1/1:4, consolidations), else `kind = "other"`. Both kinds adjust stored `open, high, low, close, prev_close` × factor and `volume, deliv_qty` ÷ factor; only `share_count` adjusts owner lots later.
+- `adjustments` are append-only and never trimmed.
 
 - [ ] **Step 1: Write failing tests**
   - `test_local_store_roundtrip` and `test_s3_store_roundtrip` (moto): write then read returns same bytes; missing key → None.
   - `test_append_day_adds_rows`: history with 2 days for `AAA`, append day 3 → 3 rows, sorted by `(symbol, date)`.
   - `test_append_day_idempotent`: appending the same day twice → no duplicate `(symbol, date)` rows, values from the second call.
-  - `test_split_adjusts_history`: stored `AAA` closes `[1000, 1010]`, volume `[100, 100]`; day 3 `prev_close = 505` (1:2 split) → stored closes become `[500, 505]`, volumes `[200, 200]`, returns `[Adjustment("AAA", day3, 0.5)]`.
+  - `test_split_adjusts_history`: stored `AAA` closes `[1000, 1010]`, volume `[100, 100]`; day 3 `prev_close = 505` (1:2 split) → stored closes `[500, 505]`, volumes `[200, 200]`, returns `[Adjustment("AAA", day3, 0.5, "share_count")]`.
   - `test_small_gap_not_adjusted`: `prev_close = 1005` vs stored `1010` (0.5%) → no adjustment.
+  - `test_missing_session_no_inference`: stored up to Tue, Wed unfetchable, Thu `prev_close` = Wed's close (12% above Tue's) with `AAA in gap_symbols` → history unchanged, one `DataIssue`, no `Adjustment`.
+  - `test_fill_gaps_fetches_missing`: stored up to Tue, archive has Wed → Wed appended before Thu, no issue.
+  - `test_cash_dividend_no_change`: `prev_close` equals stored close on ex-dividend day → nothing.
+  - `test_non_ratio_adjustment_is_other`: factor 0.93 with no gap → history adjusted, `kind == "other"`.
+  - `test_rerun_after_split_idempotent`: append split day twice (second call on the already-adjusted history) → closes still `[500, 505, …]`, exactly one `Adjustment` recorded (dedupe on `(symbol, ex_date)`).
+  - `test_nifty_return`: 22 closes ending 110 from 100 → `0.10`; last value 3 sessions stale → None.
   - `test_keep_days_trims`: `keep_days=3` with 5 dates → only the latest 3 dates remain.
   - `test_backfill_skips_404s`: fake archive returns None for one weekday → result has the other days, no error.
 - [ ] **Step 2: Run** `uv run pytest tests/test_store.py tests/test_history.py -v` → FAIL.
@@ -297,8 +319,8 @@ Owner actions (the builder prepares commands; the owner runs them with their AWS
   - `InputIssue(file: str, line: int, message: str)`
 - Produces (`inputs.py`):
   - `parse_holdings(text: str, known_symbols: set[str]) -> tuple[list[Lot], list[InputIssue]]` — tolerates BOM, CRLF, blank lines, surrounding spaces, lowercase symbols (uppercased); `stop_loss`/`notes` optional; issues for unknown symbol, bad number/date, quantity ≤ 0, buy_date in the future.
-  - `adjust_lots(lots: list[Lot], adjustments: list[Adjustment]) -> list[Lot]` — for each lot, multiply `buy_price` and `stop_loss` by the product of factors for that symbol with `ex_date > buy_date`; quantity ÷ product (rounded to int).
-  - `aggregate(lots: list[Lot]) -> list[Position]` — weighted-average price, summed quantity, earliest buy date, the lowest non-null owner stop (most conservative), notes joined with `; `.
+  - `adjust_lots(lots: list[Lot], adjustments: list[Adjustment]) -> tuple[list[Lot], set[str]]` — for each lot, multiply `buy_price` and `stop_loss` by the product of `share_count` factors for that symbol with `ex_date > buy_date`; quantity ÷ product (rounded to int). Returns the symbols with an `other`-kind adjustment after a lot's buy date **on the latest session** (these become CHECK in Task 8).
+  - `aggregate(lots: list[Lot]) -> list[Position]` — weighted-average price, summed quantity, earliest buy date, the **highest (tightest)** non-null owner stop (owner's decision), notes joined with `; `. `Position` also carries `lots_key: frozenset[tuple[date, float, int]]` (each lot's buy_date, adjusted price, quantity) and `latest_buy_date: date`.
   - `class GithubFiles(repo: str, ref: str, token: str, client: httpx.Client | None = None)` with `get(path: str) -> str | None` (GET `https://api.github.com/repos/{repo}/contents/{path}?ref={ref}`, `Accept: application/vnd.github.raw`).
   - `fetch_input(name: str, github: GithubFiles | None, store: Store, local_dir: Path | None) -> tuple[str | None, str]` returning `(text, source)` where source ∈ `"github" | "local" | "cache" | "missing"`. On GitHub success, writes `inputs/{name}` to the store as the last-good copy; on failure, reads that cache.
 
@@ -306,7 +328,8 @@ Owner actions (the builder prepares commands; the owner runs them with their AWS
   - `test_parse_phone_edited_file`: `"﻿symbol,buy_date,buy_price,quantity,stop_loss,notes\r\n tatapower ,2026-11-20,410.5,50,,results play\r\n\r\n"` → one Lot `TATAPOWER`, stop None, no issues.
   - `test_parse_header_only` → `([], [])`.
   - `test_parse_reports_bad_rows`: unknown symbol `TATAPOWR`, price `abc`, quantity `0` → 3 issues with correct line numbers, valid rows still returned.
-  - `test_adjust_lots_after_split`: lot bought 2026-10-01 at 1000 × 10, stop 900; adjustment factor 0.5 on 2026-11-01 → price 500, stop 450, quantity 20. Adjustment dated before buy_date → unchanged.
+  - `test_adjust_lots_after_split`: lot bought 2026-10-01 at 1000 × 10, stop 900; `share_count` factor 0.5 on 2026-11-01 → price 500, stop 450, quantity 20. Adjustment dated before buy_date → unchanged. An `other` adjustment → lot unchanged, symbol in the returned CHECK set.
+  - `test_aggregate_tightest_owner_stop`: lots with stops 380 and 395 → position stop 395.
   - `test_aggregate_two_lots`: 10 @ 100 and 30 @ 200 → quantity 40, avg 175, first_buy_date = earlier.
   - `test_fetch_input_falls_back_to_cache`: GitHub mock 500 with cached `inputs/holdings.csv` in a LocalStore → returns cached text, source `"cache"`; GitHub success → source `"github"` and cache written.
 - [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** → PASS.
@@ -325,15 +348,17 @@ Owner actions (the builder prepares commands; the owner runs them with their AWS
 - Consumes: `Position`, feature row (Task 6), symbol's adjusted history slice.
 - Produces:
   - `Signal(name: str, strength: Literal["exit", "strong", "warning", "partial"], reason: str)`
-  - `HoldingVerdict(symbol: str, verdict: Literal["EXIT", "WATCH", "BOOK PARTIAL", "HOLD", "NO DATA"], signals: list[Signal], close: float | None, pnl_pct: float | None, stop: float | None, quantity: int, avg_price: float, previous_verdict: str | None)`
+  - `HoldingVerdict(symbol: str, verdict: Literal["EXIT", "WATCH", "BOOK PARTIAL", "HOLD", "NO DATA", "CHECK"], signals: list[Signal], close: float | None, pnl_pct: float | None, stop: float | None, quantity: int, avg_price: float, previous_verdict: str | None)`
   - `holding_signals(pos: Position, f: pd.Series, sym_history: pd.DataFrame, nifty_ret_1m: float, industry_ret_1m: float, cfg: HoldingsConfig) -> tuple[list[Signal], float]` (returns signals and the stop used).
   - `decide(signals: list[Signal]) -> str` — `EXIT` if any `exit` or ≥ 2 `strong`; else `WATCH` if 1 `strong` or any `warning`; else `BOOK PARTIAL` if any `partial`; else `HOLD`. (WATCH outranks BOOK PARTIAL; the partial signal still shows in the reasons.)
   - This ordering is what satisfies the spec's anti-flip-flop rule: warnings alone can never produce EXIT, while a stop hit or 2 strong signals always does, the same day.
-  - `evaluate_holdings(positions, features, history, nifty_ret_1m, industry_ret_1m: dict[str, float], cfg, previous: dict[str, str]) -> list[HoldingVerdict]` — position missing from `features` → `NO DATA` with reason `"no price today — check the symbol"`.
-  - `RunState(as_of: date, holding_verdicts: dict[str, str])`; `load_state(store) -> RunState | None`; `save_state(store, state)` at key `state/latest.json`.
+  - `evaluate_holdings(positions, features, history, nifty_ret_1m: float | None, industry_ret_1m: dict[str, float], cfg, previous: HoldingState | None, check_symbols: set[str], as_of: date) -> tuple[list[HoldingVerdict], HoldingState]` (`nifty_ret_1m` None → weak-vs-market skipped) — position missing from `features` → `NO DATA` with reason `"no price today — check the symbol"`.
+  - `StopState(stop: float, anchor_date: date, lots_key: frozenset)`; `HoldingState(as_of: date, verdicts: dict[str, str], stops: dict[str, StopState])`; `HoldingState.to_json()/from_json()` — stored inside the run snapshot by Task 11 (no separate `state/latest.json`).
+  - `ratchet_stop(pos: Position, computed: float, prev: StopState | None) -> StopState` — owner stop set → `StopState(owner_stop, …)` as is; no `prev` → computed with anchor = `first_buy_date`; `pos.lots_key` has a lot not in `prev.lots_key` (lot **added**) → reset: computed fresh with anchor = `pos.latest_buy_date`; lots only removed/reduced or unchanged → `max(prev.stop, computed)` keeping `prev.anchor_date`.
+  - CHECK symbols from Task 7: verdict `CHECK` with reason `"price adjusted by NSE (not a split/bonus) — verify your lot"`; stop/max-loss signals suppressed that session, other signals still listed.
 
 Signals (spec §7.4, thresholds from `HoldingsConfig`):
-- **Stop** (`exit`): stop = owner `stop_loss` if set; else `max(initial, trailing)` where initial = `avg_price − initial_atr_multiple × ATR on first_buy_date` (or earliest available ATR) and trailing = `highest close since first_buy_date − trailing_atr_multiple × atr14`. If ATR is unavailable: `avg_price × (1 − max_loss_pct/100)`. Fires when `close < stop`.
+- **Stop** (`exit`): computed = `max(initial, trailing)` where initial = `avg_price − initial_atr_multiple × ATR on anchor_date` (or earliest available ATR) and trailing = `highest close since anchor_date − trailing_atr_multiple × atr14`; no ATR → `avg_price × (1 − max_loss_pct/100)`. The stop used = `ratchet_stop(...)`. Fires when `close < stop`.
 - **Max loss** (`strong`): `pnl_pct ≤ −max_loss_pct`.
 - **Trend break** (`strong`): `close < ema50`, or `close < ema20` and `days_above_ema20 ≥ short_ema_min_days_above`.
 - **Distribution** (`strong`): `pct_change < 0`, `vol_multiple ≥ distribution_volume_multiple`, `deliv_pct > deliv_avg20` (skipped when delivery is NaN).
@@ -345,12 +370,16 @@ Signals (spec §7.4, thresholds from `HoldingsConfig`):
 - [ ] **Step 1: Write failing tests** (build feature rows by hand)
   - `test_stop_hit_is_exit` · `test_two_strong_is_exit` · `test_one_strong_is_watch` · `test_two_down_days_only_is_watch` (owner's rule) · `test_overextended_is_partial` · `test_watch_outranks_partial` · `test_healthy_is_hold`.
   - `test_owner_stop_overrides_computed`.
-  - `test_trailing_stop_ratchets`: highest close 500, ATR 10 → trailing 475; initial 430 → stop 475.
+  - `test_trailing_stop_computed`: highest close 500, ATR 10 → trailing 475; initial 430 → computed 475.
+  - `test_stop_never_moves_down_when_atr_rises`: prev stop 475, same high, ATR 20 → computed 460 → stop stays 475.
+  - `test_new_lot_resets_anchor`: peak 600 on 2026-10-10, new lot bought 2026-11-20 at 520, highest since then 530, ATR 10 → stop reset to 505 (not 575), anchor 2026-11-20.
+  - `test_selling_lot_keeps_stop`: lots_key shrinks → prev stop kept.
+  - `test_check_verdict_suppresses_stop`: symbol in CHECK set with close below stop → verdict CHECK, not EXIT.
   - `test_short_history_fallback_stop`: ATR NaN, avg 100, max_loss 8 → stop 92.0; verdict still computed.
   - `test_missing_today_is_no_data`.
   - `test_delivery_nan_skips_distribution`.
   - `test_previous_verdict_carried`: previous `{"INFY": "WATCH"}` → `previous_verdict == "WATCH"`.
-  - `test_state_roundtrip` (LocalStore).
+  - `test_holding_state_json_roundtrip`.
 - [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** → PASS.
 - [ ] **Step 5: Commit** `feat: holding sell-signal checks and verdicts`.
 
@@ -424,24 +453,38 @@ Layout (spec §9): summary block first (≈40 lines on a phone): market line; YO
 ### Task 11: Daily pipeline, polling, CLI `run`, end-to-end test
 
 **Files:**
-- Create: `src/mint/pipeline.py`
+- Create: `src/mint/runs.py`, `src/mint/pipeline.py`
 - Modify: `src/mint/cli.py`
-- Test: `tests/test_pipeline.py`, `tests/fixtures/e2e/` (≈ 70 days of synthetic bhavcopies for 6 symbols, an index file, an industry list, a holdings.csv)
+- Test: `tests/test_runs.py`, `tests/test_pipeline.py`, `tests/fixtures/e2e/` (≈ 70 days of synthetic bhavcopies for 6 symbols, an index file, an industry list, a holdings.csv)
 
 **Interfaces:**
 - Consumes: everything above.
 - Produces:
   - `@dataclass Deps(store: Store, archive: NseArchive, github: GithubFiles | None, local_inputs: Path | None, email: Callable[[str, str, str], str] | None, now: Callable[[], datetime], sleep: Callable[[float], None])`
+  - `runs.py` (spec §9.1), on top of `Store` plus `create_if_absent(key, data) -> bool` and `put_if_match(key, data, etag: str | None) -> bool` (S3: `IfNoneMatch="*"` / `IfMatch`; LocalStore: `os.open(O_EXCL)` / compare-and-rename) — add both to `Store` in `store.py`:
+    - `acquire_lock(store, as_of, run_id) -> bool` → `runs/{date}/lock.json`; False → exit 0 with log "another run holds the lock". `release_lock`. `--force-unlock` CLI flag deletes a stale lock.
+    - `Pointer(date: date, prefix: str, previous_date: date | None, previous_prefix: str | None)`; `read_pointer(store) -> tuple[Pointer | None, str | None]` (with ETag) from `current.json`; `base_snapshot(pointer, as_of) -> str | None` = `pointer.prefix` if `pointer.date < as_of`, `pointer.previous_prefix` if `pointer.date == as_of` (rerun), error if `pointer.date > as_of`.
+    - Snapshot `snapshots/{date}/{run_id}/` holds `history.parquet`, `adjustments.parquet`, `index_history.parquet`, `holding_state.json`; `publish_pointer(store, new: Pointer, etag) -> bool` (conditional; False → exit 1 "concurrent update").
+    - `EmailRecord(status: Literal["sending", "accepted"], message_id: str | None, at: datetime)` at `runs/{date}/email.json`; `should_send(record, force) -> bool` = no record, or `sending` (ambiguous → resend), or `force`.
+    - Also writes `ref/calendar.json` (`Calendar.to_json()`) at publish time.
+  - `start_watchdog(deadline: datetime, now) -> threading.Timer` — at the deadline logs "hard deadline reached" and calls `os._exit(1)`.
   - `wait_for_bhavcopy(archive, as_of, poll_until: datetime, interval_s: float, now, sleep) -> bytes | None`
   - `run_daily(as_of: date, deps: Deps, base_cfg: Config) -> int` (exit code).
-  - CLI `mint run [--date D] [--local-store PATH] [--local-inputs DIR] [--no-email] [--out FILE]`; default date = today in `Asia/Kolkata`; env vars as in Task 3.
+  - CLI `mint run [--date D] [--local-store PATH] [--local-inputs DIR] [--no-email] [--out FILE] [--write] [--resend] [--force-unlock]`; default date = today in `Asia/Kolkata`; env vars as in Task 3. **Diagnostic mode:** when `--date` ≠ today IST against the S3 store and `--write` is absent, the run is read-only — no lock, snapshot, pointer, email record or `ref/calendar.json`; report saved under `diagnostics/{date}-{run_id}.html`; email only with `--resend`, subject prefixed `[DIAGNOSTIC]`.
 
-Flow: load config (GitHub `config.yaml` → cache → packaged default; invalid YAML → default + warning) → if not trading day: log and return 0 → wait for bhavcopy until `poll_until_ist`; none → return 2 → load history, `append_day`, save history + adjustments → fetch industry list (cache `ref/industries.csv`, warn if stale/missing), index close (warn if missing), surveillance (warn if not configured) → features → universe, scoring, unusual, overview → holdings: fetch/parse/adjust/aggregate/evaluate with previous state → render → save `reports/{date}.html` → send email (unless `--no-email`) → save state → return 0. Any exception → log traceback, return 1. Wall clock past `hard_deadline_ist` at any stage → return 1.
+Flow: start watchdog → load config (GitHub `config.yaml` → cache → packaged default; invalid YAML → default + warning) → not a session: log, return 0 (no lock, no writes) → `acquire_lock` (False → return 0) → if `not calendar.has_year(as_of.year)`: warning "holiday list missing for {year}" → wait for bhavcopy until `poll_until_ist`; none → return 2 → read pointer; load base snapshot → `fill_gaps` + `append_day` (+ index history) → fetch industry list (cache `ref/industries.csv`), index close, surveillance; every failure → warning per spec §6.2 table → features → universe, scoring, unusual, overview → holdings: fetch/parse/`adjust_lots`/aggregate/evaluate against the base snapshot's `HoldingState` (the previous **session**) → render → write snapshot → save `reports/{date}.html` → email: `should_send` → write `sending` → SES → write `accepted` + message id (skip with `--no-email`) → `publish_pointer` → release lock → return 0. Any exception → log traceback, release lock, return 1 (pointer untouched).
 
 - [ ] **Step 1: Write failing tests**
   - `test_e2e_local_run`: LocalStore + local inputs + fake archive over the fixtures, `email` captured → returns 0; captured subject starts with `"Mint · "`; `reports/<date>.html` exists; holdings section contains the fixture's holding.
-  - `test_rerun_same_day_idempotent`: run twice → history row count unchanged on the second run; one report file.
-  - `test_holiday_exits_quietly`: date in `holidays` → 0, no email, no fetch.
+  - `test_rerun_same_day_idempotent`: run twice → history row count unchanged; one report file; **one** email sent (second run sees `accepted`); second run's `previous_verdict` comes from the previous session, not the first run.
+  - `test_concurrent_start_second_exits`: lock pre-created → returns 0, no fetch, no email.
+  - `test_crash_between_writes_keeps_pointer`: fake store raises after the snapshot write, before `publish_pointer` → returns 1; `current.json` still points at the previous snapshot; the next run builds from it.
+  - `test_ambiguous_send_resends_once`: `email.json` = `sending`, no id → rerun sends, record becomes `accepted`.
+  - `test_ses_failure_records_no_acceptance`: SES raises → return 1, record stays `sending`, pointer not published.
+  - `test_diagnostic_run_is_read_only`: `--date` in the past against S3 without `--write` → store keys unchanged except `diagnostics/…`; no email record.
+  - `test_extra_session_runs` and `test_missing_year_warns`.
+  - `test_degraded_sources`: index file missing with 1-day-old index history → weak-vs-market still computed; surveillance missing → buy ideas present + banner text; industry list missing with no cache → warning, all industries "Other".
+  - `test_holiday_exits_quietly`: date in `holidays` → 0, no email, no fetch, no lock.
   - `test_missing_bhavcopy_returns_2`: archive always None, fake clock advanced by `sleep` past `poll_until` → 2, polled every 15 min.
   - `test_optional_sources_become_warnings`: index and industry fetch fail → 0, warnings mention both.
   - `test_bad_holdings_row_reported_not_fatal`.
@@ -454,9 +497,15 @@ Flow: load config (GitHub `config.yaml` → cache → packaged default; invalid 
 
 ### Task 12: OWNER CHECKPOINT B — go live
 
+- [ ] **Step 0 (privacy gate — nothing below until this passes):** Owner switches `ryandam9/Mint` to **private** and sets `master` as the default branch. Verify: `curl -s -o /dev/null -w '%{http_code}' https://api.github.com/repos/ryandam9/Mint/contents/holdings.csv` → `404` (unauthenticated). Set `github_repo = "ryandam9/Mint"`, `github_ref = "master"` in `terraform.tfvars`; after deploy, the run log line `inputs: holdings.csv from github ryandam9/Mint@master` confirms the ref.
 - [ ] **Step 1:** Builder finds the current ASM/GSM list URL on `nsearchives.nseindia.com` (owner may need to copy it from the NSE website in a browser); set `run.surveillance_url` default in `config.yaml` or leave unset (report warns). Commit.
-- [ ] **Step 2:** Owner adds NSE 2026–2027 trading holidays to `config.yaml` and real lots to `holdings.csv` on `master` (via GitHub app).
+- [ ] **Step 2:** Owner adds NSE 2026–2027 trading holidays (and any announced special sessions to `extra_sessions`) to `config.yaml`, and real lots to `holdings.csv` on `master` (via GitHub app) — only after Step 0.
 - [ ] **Step 3:** Owner creates the fine-grained GitHub token (read-only, `Contents: read`, repo `ryandam9/Mint` only) and stores it: `aws ssm put-parameter --name /mint/github_token --type SecureString`.
 - [ ] **Step 4:** Owner deploys the image, runs one-off `["backfill","--days","400"]` on Fargate (expect ~10 min), then one-off `["run"]` → email arrives in the inbox (not spam).
-- [ ] **Step 5:** Prove alerting: one-off `["probe","--date","2026-11-29"]` (a Sunday — no file, exit 2) → SNS alert email arrives naming exit code 2.
-- [ ] **Step 6:** Set `schedule_enabled = true`, `terraform apply`. Next trading day at 19:00 IST the report arrives unattended. Commit `docs: go-live notes` in `infra/README.md`.
+- [ ] **Step 5: Alert drills** (each must produce exactly the expected email):
+  - Crash: one-off `["probe","--date","2026-11-29"]` (a Sunday, no file → exit 2) → SNS "exit code 2".
+  - Failed startup: one-off run with a non-existent image tag (`--overrides` container image `…:does-not-exist`) → SNS naming `TaskFailedToStart` / CannotPullContainer.
+  - No invocation: with the schedule still disabled on a session day, invoke `mint-check-delivery` manually (Lambda console "Test") after 22:30 IST → "no report delivered for {date}".
+  - Task ran but no email: one-off `["run","--no-email","--write"]` on a session day, then invoke the check → alert fires (no `accepted` record).
+  - Quiet holiday: invoke the check with a date in `holidays` (test event `{"date": "YYYY-MM-DD"}`, supported by the handler) → no email.
+- [ ] **Step 6:** Set `schedule_enabled = true`, `terraform apply`. Next session at 19:00 IST the report arrives unattended. Commit `docs: go-live notes` in `infra/README.md`.
