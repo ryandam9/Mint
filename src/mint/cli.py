@@ -77,7 +77,7 @@ def backfill(days: int | None, end_: datetime | None, local_store: str | None) -
     from pathlib import Path
 
     from mint.history import backfill as run_backfill
-    from mint.history import write_backfill_snapshot
+    from mint.runs import write_backfill_snapshot
     from mint.store import LocalStore, S3Store
 
     logging.basicConfig(level=logging.WARNING, format="%(message)s")

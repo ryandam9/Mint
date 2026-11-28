@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import io
-import json
 import logging
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -21,7 +20,6 @@ log = logging.getLogger(__name__)
 HISTORY_FILE = "history.parquet"
 ADJUSTMENTS_FILE = "adjustments.parquet"
 INDEX_HISTORY_FILE = "index_history.parquet"
-CURRENT_KEY = "current.json"
 KEEP_SERIES = ("EQ", "BE")
 NIFTY_NAME = "Nifty 50"
 SHARE_COUNT_FACTORS = (1 / 2, 1 / 5, 1 / 10, 2 / 5, 1 / 3, 2 / 3, 1 / 4, 4 / 5, 2, 5, 10)
@@ -456,25 +454,3 @@ def backfill(
         if s >= first:
             index_history = append_index_day(index_history, index_raw[s], trading_days)
     return history, adjustments, index_history
-
-
-def write_backfill_snapshot(
-    store: Store,
-    end: date,
-    history: pd.DataFrame,
-    adjustments: list[Adjustment],
-    index_history: pd.DataFrame,
-) -> str:
-    """Write the first snapshot (run id ``backfill``) and point ``current.json`` at it."""
-    prefix = f"snapshots/{end.isoformat()}/backfill/"
-    save_history(store, prefix, history)
-    save_adjustments(store, prefix, adjustments)
-    save_index_history(store, prefix, index_history)
-    pointer = {
-        "date": end.isoformat(),
-        "prefix": prefix,
-        "previous_date": None,
-        "previous_prefix": None,
-    }
-    store.write_bytes(CURRENT_KEY, json.dumps(pointer).encode(), "application/json")
-    return prefix

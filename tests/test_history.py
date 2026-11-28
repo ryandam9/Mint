@@ -16,8 +16,8 @@ from mint.history import (
     merge_adjustments,
     nifty_return,
     save_adjustments,
-    write_backfill_snapshot,
 )
+from mint.runs import write_backfill_snapshot
 from mint.store import LocalStore
 
 CAL = Calendar(frozenset(), frozenset())

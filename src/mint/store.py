@@ -1,12 +1,25 @@
-"""Byte-level storage abstraction: local directory or S3."""
+"""Byte-level storage abstraction: local directory or S3.
+
+Besides plain reads and writes, a store offers the two conditional writes the run protocol
+(``mint.runs``) needs: create-only-if-absent (the date lock) and replace-only-if-unchanged
+(the ``current.json`` pointer), keyed by an opaque ETag.
+"""
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import hashlib
+import os
+import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Protocol
 
 import boto3
 from botocore.exceptions import ClientError
+
+_PRECONDITION_CODES = ("PreconditionFailed", "ConditionalRequestConflict", "412", "409")
 
 
 class Store(Protocol):
@@ -16,21 +29,96 @@ class Store(Protocol):
         self, key: str, data: bytes, content_type: str = "application/octet-stream"
     ) -> None: ...
 
+    def read_with_etag(self, key: str) -> tuple[bytes | None, str | None]: ...
+
+    def create_if_absent(
+        self, key: str, data: bytes, content_type: str = "application/octet-stream"
+    ) -> bool: ...
+
+    def put_if_match(
+        self,
+        key: str,
+        data: bytes,
+        etag: str | None,
+        content_type: str = "application/octet-stream",
+    ) -> bool: ...
+
+    def delete(self, key: str) -> None: ...
+
+
+def _etag(data: bytes) -> str:
+    return hashlib.md5(data, usedforsecurity=False).hexdigest()
+
 
 class LocalStore:
+    LOCK_FILE = ".mint-store.lock"
+
     def __init__(self, root: Path) -> None:
         self._root = Path(root)
 
+    def _path(self, key: str) -> Path:
+        return self._root / key
+
     def read_bytes(self, key: str) -> bytes | None:
-        p = self._root / key
+        p = self._path(key)
         return p.read_bytes() if p.is_file() else None
 
     def write_bytes(
         self, key: str, data: bytes, content_type: str = "application/octet-stream"
     ) -> None:
-        p = self._root / key
+        p = self._path(key)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(data)
+
+    def read_with_etag(self, key: str) -> tuple[bytes | None, str | None]:
+        data = self.read_bytes(key)
+        return (None, None) if data is None else (data, _etag(data))
+
+    def create_if_absent(
+        self, key: str, data: bytes, content_type: str = "application/octet-stream"
+    ) -> bool:
+        p = self._path(key)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            return False
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        return True
+
+    @contextlib.contextmanager
+    def _exclusive(self) -> Iterator[None]:
+        self._root.mkdir(parents=True, exist_ok=True)
+        with open(self._root / self.LOCK_FILE, "a") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lf, fcntl.LOCK_UN)
+
+    def put_if_match(
+        self,
+        key: str,
+        data: bytes,
+        etag: str | None,
+        content_type: str = "application/octet-stream",
+    ) -> bool:
+        """Compare-and-rename under a store-wide file lock; ``etag=None`` means "must not exist"."""
+        p = self._path(key)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with self._exclusive():
+            _, current = self.read_with_etag(key)
+            if current != etag:
+                return False
+            fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=f".{p.name}.")
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.replace(tmp, p)
+        return True
+
+    def delete(self, key: str) -> None:
+        self._path(key).unlink(missing_ok=True)
 
 
 class S3Store:
@@ -38,16 +126,57 @@ class S3Store:
         self._bucket = bucket
         self._client = client or boto3.client("s3")
 
-    def read_bytes(self, key: str) -> bytes | None:
+    def _get(self, key: str):
         try:
-            resp = self._client.get_object(Bucket=self._bucket, Key=key)
+            return self._client.get_object(Bucket=self._bucket, Key=key)
         except ClientError as e:
             if e.response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):
                 return None
             raise
-        return resp["Body"].read()
+
+    def read_bytes(self, key: str) -> bytes | None:
+        resp = self._get(key)
+        return None if resp is None else resp["Body"].read()
 
     def write_bytes(
         self, key: str, data: bytes, content_type: str = "application/octet-stream"
     ) -> None:
         self._client.put_object(Bucket=self._bucket, Key=key, Body=data, ContentType=content_type)
+
+    def read_with_etag(self, key: str) -> tuple[bytes | None, str | None]:
+        resp = self._get(key)
+        if resp is None:
+            return None, None
+        return resp["Body"].read(), resp["ETag"]
+
+    def _conditional_put(self, key: str, data: bytes, content_type: str, **cond) -> bool:
+        try:
+            self._client.put_object(
+                Bucket=self._bucket, Key=key, Body=data, ContentType=content_type, **cond
+            )
+        except ClientError as e:
+            err = e.response.get("Error", {}).get("Code")
+            status = str(e.response.get("ResponseMetadata", {}).get("HTTPStatusCode"))
+            if err in _PRECONDITION_CODES or status in ("412", "409"):
+                return False
+            raise
+        return True
+
+    def create_if_absent(
+        self, key: str, data: bytes, content_type: str = "application/octet-stream"
+    ) -> bool:
+        return self._conditional_put(key, data, content_type, IfNoneMatch="*")
+
+    def put_if_match(
+        self,
+        key: str,
+        data: bytes,
+        etag: str | None,
+        content_type: str = "application/octet-stream",
+    ) -> bool:
+        if etag is None:
+            return self._conditional_put(key, data, content_type, IfNoneMatch="*")
+        return self._conditional_put(key, data, content_type, IfMatch=etag)
+
+    def delete(self, key: str) -> None:
+        self._client.delete_object(Bucket=self._bucket, Key=key)
