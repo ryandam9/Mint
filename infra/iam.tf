@@ -67,9 +67,14 @@ data "aws_iam_policy_document" "task" {
   }
 
   statement {
-    sid       = "SendReport"
-    actions   = ["ses:SendEmail", "ses:SendRawEmail"]
-    resources = [aws_sesv2_email_identity.sender.arn]
+    sid     = "SendReport"
+    actions = ["ses:SendEmail", "ses:SendRawEmail"]
+    # In the SES sandbox, SendEmail is also authorised against the recipient
+    # identity, so both are listed.
+    resources = [
+      aws_sesv2_email_identity.sender.arn,
+      aws_sesv2_email_identity.recipient.arn,
+    ]
   }
 }
 
@@ -127,6 +132,13 @@ data "aws_iam_policy_document" "scheduler" {
       variable = "iam:PassedToService"
       values   = ["ecs-tasks.amazonaws.com"]
     }
+  }
+
+  # Scheduler delivers failed invocations to the DLQ with this role.
+  statement {
+    sid       = "SendToDlq"
+    actions   = ["sqs:SendMessage"]
+    resources = [aws_sqs_queue.scheduler_dlq.arn]
   }
 }
 

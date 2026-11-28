@@ -13,7 +13,8 @@ IDs, domains and addresses live only in the gitignored `terraform.tfvars`.
    terraform init && terraform apply -var state_bucket=<unique-name>
    ```
    Copy the `backend_hcl` output to `infra/backend.hcl` (see `backend.hcl.example`).
-2. **Create the SSM parameter by hand** (never in Terraform state):
+2. **Create the SSM parameter by hand, before `terraform apply`** (never in Terraform state; the
+   `alias/aws/ssm` KMS lookup in the plan fails until the first SSM parameter exists):
    ```
    aws ssm put-parameter --region ap-southeast-2 --name /mint/github_token \
      --type SecureString --value '<fine-grained token, read-only on the repo>'
