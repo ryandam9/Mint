@@ -1,0 +1,4 @@
+symbol,buy_date,buy_price,quantity,stop_loss,notes
+ALPHA,2026-10-01,215.50,40,,synthetic test lot
+ALPHA,2026-10-20,220.00,10,,
+GOLF,2026-09-15,350.00,25,300,synthetic test lot

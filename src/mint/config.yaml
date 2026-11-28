@@ -1,0 +1,50 @@
+universe:
+  series: [EQ]
+  min_close: 20
+  min_avg_turnover_lacs: 200      # ₹2 crore, 20-day average
+  min_history_days: 60
+  long_history_days: 200
+scoring:
+  top_n_ideas: 5
+  top_n_report: 20
+  weights: {trend: 30, momentum: 15, relative_strength: 25, breakout: 20, accumulation: 10}
+  rsi_healthy: [50, 70]
+  rsi_overbought: 75
+  breakout_volume_multiple: 1.5
+  chase_gain_pct: 8
+  chase_penalty: 15
+  max_atr_pct: 6
+  atr_penalty: 10
+  stop_atr_multiple: 2.0
+  entry_atr_band: 0.5
+  target_risk_multiple: 2.0
+unusual:
+  volume_multiple: 3.0
+  min_deliv_pct: 50
+  top_n: 3
+holdings:
+  trailing_atr_multiple: 2.5
+  initial_atr_multiple: 2.0
+  max_loss_pct: 8
+  trend_ema: 50
+  short_ema: 20
+  short_ema_min_days_above: 10
+  distribution_volume_multiple: 1.5
+  consecutive_down_days: 2
+  weak_vs_market_pts: 5
+  overextended_rsi: 80
+  overextended_above_ema20_pct: 15
+run:
+  history_trading_days: 400
+  poll_interval_minutes: 15
+  poll_until_ist: "21:30"
+  hard_deadline_ist: "23:00"
+  surveillance_url: null   # optional override of the REG_IND URL; may contain {ddmmyy}
+  http_timeout_s: 30
+history:
+  min_factor_dev: 0.02              # prev_close vs stored close mismatch below this is ignored
+  share_count_tolerance: 0.01       # relative tolerance for matching split/bonus ratios
+  max_other_adjust_fraction: 0.05   # above this share of symbols mismatching, assume a missed session
+  index_max_stale_sessions: 2       # Nifty return is None when the last index value is older
+holidays: []        # NSE trading holidays, YYYY-MM-DD; owner updates yearly from NSE circulars
+extra_sessions: []  # special sessions (e.g. Saturday sessions, Muhurat trading)

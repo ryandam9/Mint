@@ -1,0 +1,11 @@
+# Copy to terraform.tfvars (gitignored) and fill in.
+region           = "ap-southeast-2"
+data_bucket      = "your-unique-mint-data-bucket"
+image_tag        = "abc1234" # printed by scripts/deploy.sh
+notify_domain    = "example.com"
+hosted_zone_name = "example.com"
+report_email     = "you@example.com"
+alert_email      = "you@example.com"
+github_repo      = "owner/repo"
+github_ref       = "main"
+schedule_enabled = false

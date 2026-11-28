@@ -1,0 +1,2 @@
+# Enter buy price and quantity exactly as on your contract note (before any later split/bonus) — Mint adjusts automatically for actions inside its price history. For a split/bonus that happened before the history start date shown in the report, enter post-action values. Lines starting with # are ignored.
+symbol,buy_date,buy_price,quantity,stop_loss,notes
