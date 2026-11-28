@@ -16,6 +16,7 @@ from mint.state import HoldingState, StopState
 NO_DATA_REASON = "no price today — check the symbol"
 CHECK_REASON = "price adjusted by NSE (not a split/bonus) — verify your lot"
 _STOP_SIGNALS = {"stop", "max_loss"}
+ATR_SESSIONS = 14
 
 
 def _rs(x: float) -> str:
@@ -56,15 +57,15 @@ def _anchor(pos: Position, prev: StopState | None) -> date:
 def carry_state(
     prev: StopState, symbol: str, adjustments: list[Adjustment], as_of: date
 ) -> StopState:
-    """Rescale the persisted computed stop for share-count changes since ``prev.as_of``."""
+    """Rescale the persisted computed stop for every price adjustment since ``prev.as_of``.
+
+    The computed stop lives in the adjusted-history price space, so it follows every
+    factor applied to history — splits/bonuses and "other" actions (demergers, rights,
+    special dividends) alike. Lot identities stay raw (as typed) and are not touched.
+    """
     factor = 1.0
     for a in adjustments:
-        if (
-            a.symbol == symbol
-            and a.kind == "share_count"
-            and a.factor > 0
-            and prev.as_of < a.ex_date <= as_of
-        ):
+        if a.symbol == symbol and a.factor > 0 and prev.as_of < a.ex_date <= as_of:
             factor *= a.factor
     return StopState(prev.computed_stop * factor, prev.anchor_date, prev.lot_identities, as_of)
 
@@ -84,14 +85,16 @@ def compute_stop(
     anchor = pd.Timestamp(anchor_date)
     atr_anchor = float(atr14_today)
     if len(h):
-        series = atr(h["high"], h["low"], h["close"], 14).where(h["date"] <= anchor)
-        valid = series.dropna()
+        # ATR is unavailable for the first ATR_SESSIONS bars (as in features)
+        full = atr(h["high"], h["low"], h["close"], ATR_SESSIONS)
+        full = full.where(pd.Series(range(len(h)), index=h.index) >= ATR_SESSIONS - 1)
+        valid = full.where(h["date"] <= anchor).dropna()
         # ATR as of the anchor date, else the earliest available one
-        atr_anchor = (
-            float(valid.iloc[-1])
-            if len(valid)
-            else float(atr(h["high"], h["low"], h["close"], 14).iloc[0])
-        )
+        later = full.dropna()
+        if len(valid):
+            atr_anchor = float(valid.iloc[-1])
+        elif len(later):
+            atr_anchor = float(later.iloc[0])
     initial = pos.avg_price - cfg.initial_atr_multiple * atr_anchor
     since = h.loc[h["date"] >= anchor, "close"]
     if len(since):
@@ -242,7 +245,8 @@ def evaluate_holdings(
     adjustments: list[Adjustment],
 ) -> tuple[list[HoldingVerdict], HoldingState]:
     """``adjustments`` must be the same list given to ``adjust_lots`` (it rescales the
-    carried stop on a split day; omitting it would bring back a false EXIT)."""
+    carried stop for every history adjustment — split, bonus or "other"; omitting it
+    would bring back a false EXIT)."""
     prev_verdicts = previous.verdicts if previous else {}
     prev_stops = previous.stops if previous else {}
     verdicts: list[HoldingVerdict] = []
@@ -253,9 +257,10 @@ def evaluate_holdings(
         sym = pos.symbol
         prev_v = prev_verdicts.get(sym)
         prev_stop = prev_stops.get(sym)
+        carried = carry_state(prev_stop, sym, adjustments, as_of) if prev_stop else None
         if sym not in features.index:
-            if prev_stop is not None:
-                new_stops[sym] = prev_stop
+            if carried is not None:
+                new_stops[sym] = carried
             verdicts.append(
                 HoldingVerdict(
                     sym,
@@ -263,7 +268,7 @@ def evaluate_holdings(
                     [Signal("no_data", "warning", NO_DATA_REASON)],
                     None,
                     None,
-                    used_stop(pos, prev_stop) if prev_stop else pos.stop_loss,
+                    used_stop(pos, carried) if carried else pos.stop_loss,
                     pos.quantity,
                     pos.avg_price,
                     prev_v,
@@ -276,7 +281,6 @@ def evaluate_holdings(
         sym_hist = hist_by_sym.get(sym, history.iloc[0:0])
         is_check = sym in check_symbols
 
-        carried = carry_state(prev_stop, sym, adjustments, as_of) if prev_stop else None
         if is_check and carried is not None:
             state = carried  # prices are suspect: do not ratchet today
             new_stops[sym] = state

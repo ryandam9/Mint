@@ -11,6 +11,10 @@ from mint.indicators import atr, ema, rsi
 
 WINDOW = 20
 MIN_DELIV_VALUES = 5
+# Fewest own sessions before an indicator is reported; below it the value is NaN
+# ("unavailable"), never an estimate from a handful of bars (spec §7.4 relies on a
+# missing ATR to fall back to the max-loss stop for new listings).
+MIN_SESSIONS = {"atr14": 14, "rsi14": 15, "ema20": 20, "ema50": 50, "ema200": 200}
 
 
 def compute_features(
@@ -25,10 +29,11 @@ def compute_features(
     Lookbacks count the symbol's own sessions (rows), not calendar days. Averages and
     ``high20_prior``/``high55_prior`` use the sessions before ``as_of`` (today excluded);
     with fewer than 20 prior sessions the available ones are used. ``deliv_avg20``
-    ignores NaN and is NaN with fewer than 5 valid values. ``ema200`` is NaN when
-    ``days_history < 200``. ``days_above_ema20`` counts consecutive sessions before
-    today with close > ema20; ``down_streak`` counts consecutive sessions ending today
-    with close < prev_close.
+    ignores NaN and is NaN with fewer than 5 valid values. Indicators are NaN below
+    ``MIN_SESSIONS`` (atr14/atr_pct < 14, rsi14 < 15, ema20 < 20, ema50 < 50,
+    ema200 < 200 sessions); consumers treat NaN as "unavailable", not as a failed check.
+    ``days_above_ema20`` counts consecutive sessions before today with close > ema20;
+    ``down_streak`` counts consecutive sessions ending today with close < prev_close.
     """
     cutoff = pd.Timestamp(as_of)
     df = history[history["date"] <= cutoff].sort_values(["symbol", "date"], kind="stable")
@@ -61,8 +66,9 @@ def compute_features(
     for c in ("ema20", "ema50", "ema200", "rsi14", "atr14"):
         out[c] = last[c]
     out["days_history"] = last["n"].astype(int)
-    out.loc[out["days_history"] < 200, "ema200"] = np.nan
-    out["atr_pct"] = last["atr14"] / last["close"] * 100
+    for c, need in MIN_SESSIONS.items():
+        out.loc[out["days_history"] < need, c] = np.nan
+    out["atr_pct"] = out["atr14"] / out["close"] * 100
 
     out["vol_avg20"] = g20["volume"].mean()
     out["vol_multiple"] = last["volume"] / out["vol_avg20"].where(out["vol_avg20"] > 0)

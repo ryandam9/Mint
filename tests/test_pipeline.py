@@ -754,3 +754,21 @@ def test_report_archive_and_calendar_writes_are_best_effort(env, caplog):
     assert read_pointer(env.store)[0].date == D1
     assert "could not archive the report" in caplog.text
     assert "could not write the calendar" in caplog.text
+
+
+def test_top_ranked_stock_without_atr_never_crashes(env, results, monkeypatch):
+    """Pins the NaN-ATR guard before top_buy_ideas: trade levels need an ATR."""
+    real = pipeline.score_buy_setups
+    top = []
+
+    def no_atr_for_leader(universe, cfg):
+        s = real(universe, cfg)
+        top.append(s.index[0])
+        s.loc[s.index[0], "atr14"] = float("nan")
+        return s
+
+    monkeypatch.setattr(pipeline, "score_buy_setups", no_atr_for_leader)
+    assert env.run(D1) == 0
+    r = results[-1]
+    assert r.buy_ideas and top[0] not in {i.symbol for i in r.buy_ideas}
+    assert top[0] not in {i.symbol for i in r.top_setups}

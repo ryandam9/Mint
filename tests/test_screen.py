@@ -122,6 +122,20 @@ def test_short_history_trend_not_penalised():
     assert s.loc["A", "score"] == full.loc["A", "score"]
 
 
+def test_nan_emas_are_unavailable_not_failed():
+    """Only available averages count; a missing EMA neither passes nor fails a check."""
+    s = score_buy_setups(frame({"A": {"ema20": np.nan, "ema200": np.nan}}), SCFG).loc["A"]
+    full = score_buy_setups(frame({"A": {}}), SCFG).loc["A"]
+    assert s["score"] == full["score"]
+    assert "Above 50-day average (short history)" in s["reasons"]
+    none = score_buy_setups(
+        frame({"A": {"ema20": np.nan, "ema50": np.nan, "ema200": np.nan, "rsi14": np.nan}}),
+        SCFG,
+    ).loc["A"]
+    assert none["score"] < full["score"]  # no trend or momentum credit, but no crash
+    assert not any("Trend" in r or "Above" in r for r in none["reasons"])
+
+
 def test_ranking_deterministic_ties():
     s = score_buy_setups(frame({"B": {}, "A": {}, "C": {}}), SCFG)
     assert list(s.index) == ["A", "B", "C"]

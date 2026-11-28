@@ -1,3 +1,4 @@
+import dataclasses
 from datetime import date
 
 import numpy as np
@@ -7,6 +8,7 @@ import pytest
 from mint.config import HoldingsConfig
 from mint.history import Adjustment
 from mint.holdings import (
+    carry_state,
     compute_stop,
     decide,
     evaluate_holdings,
@@ -14,6 +16,7 @@ from mint.holdings import (
     ratchet_stop,
     used_stop,
 )
+from mint.indicators import atr
 from mint.models import Position, Signal
 from mint.state import HoldingState, StopState
 
@@ -169,11 +172,25 @@ def test_trailing_stop_computed():
 
 
 def test_initial_stop_dominates_when_price_fell():
-    dates = pd.bdate_range(start=pd.Timestamp(D0), periods=5)
+    dates = pd.bdate_range(start=pd.Timestamp(D0), periods=16)
     h = hist("INFY", [(d, 105.0, 95.0, 100.0) for d in dates])
     stop = compute_stop(pos(avg=100.0), h, 1.0, CFG, D0)
-    # anchor is the first bar: initial = 100 - 2*10 = 80; trailing = 100 - 2.5*1 = 97.5
+    # anchor is the first bar (no ATR yet): the earliest ATR (bar 14) = 10 is used;
+    # initial = 100 - 2*10 = 80; trailing = 100 - 2.5*1 = 97.5
     assert stop == pytest.approx(97.5)
+
+
+def test_anchor_on_listing_day_uses_first_real_atr_not_one_bar_range():
+    """Bought on a wide listing day: the initial stop must not use that single bar's range."""
+    dates = pd.bdate_range(start=pd.Timestamp(D0), periods=20)
+    rows = [(dates[0], 600.0, 480.0, 560.0)] + [(d, 562.0, 558.0, 560.0) for d in dates[1:]]
+    h = hist("IPO", rows)
+    atr_today = float(atr(h["high"], h["low"], h["close"], 14).iloc[-1])
+    cfg = dataclasses.replace(CFG, trailing_atr_multiple=100.0)  # isolate the initial stop
+    stop = compute_stop(pos("IPO", avg=555.0), h, atr_today, cfg, D0)
+    atr_bar14 = float(atr(h["high"], h["low"], h["close"], 14).iloc[13])
+    assert stop == pytest.approx(555.0 - 2 * atr_bar14)
+    assert stop > 400  # not the one-bar-range stop 555 - 2 x 120 = 315
 
 
 def test_stop_never_moves_down_when_atr_rises():
@@ -417,3 +434,87 @@ def test_adjustments_is_required_keyword():
         evaluate_holdings(*args, [])  # positional is not accepted either
     v, _ = evaluate_holdings(*args, adjustments=[])
     assert v[0].symbol == "INFY"
+
+
+def test_new_listing_has_no_trend_break_and_uses_max_loss_stop():
+    """3-session IPO (review probe): no 1-bar EMA50 'trend break', stop = avg x (1 - 8%)."""
+    from mint.features import compute_features
+    from mint.inputs import aggregate
+    from mint.models import Lot
+
+    rows = [
+        ("IPO", "EQ", "2026-11-24", 500, 520, 600, 480, 560, 1e6),
+        ("IPO", "EQ", "2026-11-25", 560, 555, 560, 530, 540, 4e5),
+        ("IPO", "EQ", "2026-11-26", 540, 538, 540, 505, 510, 3e5),
+    ]
+    cols = ["symbol", "series", "date", "prev_close", "open", "high", "low", "close", "volume"]
+    h = pd.DataFrame(rows, columns=cols)
+    h["date"] = pd.to_datetime(h["date"])
+    h["turnover_lacs"], h["trades"], h["deliv_qty"], h["deliv_pct"] = 1000.0, 1.0, 1e5, 40.0
+    d = date(2026, 11, 26)
+    f = compute_features(h, d, {})
+    assert np.isnan(f.loc["IPO", "atr14"]) and np.isnan(f.loc["IPO", "ema50"])
+    p = aggregate([Lot("IPO", date(2026, 11, 24), 555.0, 10, None, "")])
+    v, st = evaluate_holdings(p, f, h, None, {}, CFG, None, set(), d, adjustments=[])
+    assert v[0].stop == pytest.approx(555.0 * 0.92)
+    assert "trend_break" not in names(v[0].signals)
+    # a milder close on the same young listing is not an EXIT at all
+    h.loc[2, ["low", "close"]] = 525.0, 530.0
+    f = compute_features(h, d, {})
+    v, _ = evaluate_holdings(p, f, h, None, {}, CFG, None, set(), d, adjustments=[])
+    assert v[0].verdict == "WATCH" and v[0].stop == pytest.approx(510.6)
+    assert names(v[0].signals) == {"consecutive_falls"}
+
+
+def test_other_adjustment_rescales_carried_stop_no_false_exit():
+    """Demerger/special dividend ('other', x0.95): CHECK on D, no stale-stop EXIT on D+1."""
+    d_prev, d, d_next = date(2026, 11, 25), date(2026, 11, 26), AS_OF
+    p = pos(avg=800.0)
+    prev = HoldingState(d_prev, {}, {"INFY": StopState(920.0, D0, p.lot_identities, d_prev)})
+    adj = [Adjustment("INFY", d, 0.95, "other")]
+
+    f_d = pd.DataFrame([feat(close=910.0, ema20=900.0, ema50=890.0)], index=["INFY"])
+    h = flat_hist(close=905.0)
+    v, st = evaluate_holdings(
+        [p], f_d, h, 0.02, {"IT": 0.02}, CFG, prev, {"INFY"}, d, adjustments=adj
+    )
+    assert v[0].verdict == "CHECK"
+    assert v[0].stop == pytest.approx(874.0)
+    assert st.stops["INFY"].computed_stop == pytest.approx(874.0)
+
+    f_next = pd.DataFrame([feat(close=905.0, ema20=900.0, ema50=890.0, atr14=40.0)], index=["INFY"])
+    v2, st2 = evaluate_holdings(
+        [p], f_next, h, 0.02, {"IT": 0.02}, CFG, st, set(), d_next, adjustments=adj
+    )
+    assert v2[0].verdict != "EXIT"
+    assert v2[0].stop == pytest.approx(874.0)
+    assert st2.stops["INFY"].computed_stop == pytest.approx(874.0)
+
+
+def test_carry_state_scales_by_every_factor_in_window():
+    prev = StopState(1000.0, D0, {(D0, 100.0): 1}, date(2026, 11, 20))
+    adj = [
+        Adjustment("INFY", date(2026, 11, 20), 0.1, "share_count"),  # on prev.as_of: done
+        Adjustment("INFY", date(2026, 11, 23), 0.5, "share_count"),
+        Adjustment("INFY", date(2026, 11, 24), 0.9, "other"),
+        Adjustment("TCS", date(2026, 11, 24), 0.5, "other"),
+        Adjustment("INFY", date(2026, 11, 30), 0.5, "other"),  # after as_of
+    ]
+    got = carry_state(prev, "INFY", adj, AS_OF)
+    assert got.computed_stop == pytest.approx(450.0)
+    assert got.lot_identities == prev.lot_identities and got.as_of == AS_OF
+
+
+def test_no_data_shows_rescaled_stop():
+    p = pos(avg=500.0, qty=20, lots=idents((D0, 1000.0, 10)))
+    prev = HoldingState(
+        date(2026, 11, 26), {}, {"INFY": StopState(900.0, D0, p.lot_identities, date(2026, 11, 26))}
+    )
+    adj = [Adjustment("INFY", AS_OF, 0.5, "share_count")]
+    v, st = evaluate_holdings(
+        [p], pd.DataFrame(columns=list(feat().index)), flat_hist(), 0.0, {}, CFG, prev,
+        set(), AS_OF, adjustments=adj,
+    )  # fmt: skip
+    assert v[0].verdict == "NO DATA"
+    assert v[0].stop == pytest.approx(450.0)
+    assert st.stops["INFY"].computed_stop == pytest.approx(450.0)

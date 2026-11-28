@@ -46,6 +46,10 @@ def _rank(s: pd.Series) -> pd.Series:
     return s.rank(pct=True).fillna(0.0)
 
 
+def _ok(x) -> bool:
+    return not pd.isna(x)
+
+
 def _fmt(x: float) -> str:
     return f"{x:.1f}"
 
@@ -73,19 +77,19 @@ def score_buy_setups(universe: pd.DataFrame, cfg: ScoringConfig) -> pd.DataFrame
     reasons: list[list[str]] = []
     for i, (_, r) in enumerate(u.iterrows()):
         why: list[str] = []
-        # trend
+        # trend: only available averages count (NaN = too little history, not a failure)
         close = r["close"]
-        checks = [close > r["ema20"], close > r["ema50"]]
-        if not pd.isna(r["ema200"]):
-            checks += [close > r["ema200"], r["ema50"] > r["ema200"]]
+        spans = [n for n, c in ((20, "ema20"), (50, "ema50"), (200, "ema200")) if _ok(r[c])]
+        checks = [close > r[f"ema{n}"] for n in spans]
+        if 50 in spans and 200 in spans:
+            checks.append(r["ema50"] > r["ema200"])
         sat = sum(bool(c) for c in checks)
-        trend = w["trend"] * sat / len(checks)
-        if sat == len(checks):
-            why.append(
-                "Above 20/50/200-day averages"
-                if len(checks) == 4
-                else "Above 20/50-day averages (short history)"
-            )
+        trend = w["trend"] * sat / len(checks) if checks else 0.0
+        if checks and sat == len(checks):
+            label = "/".join(str(n) for n in spans)
+            plural = "s" if len(spans) > 1 else ""
+            short = "" if 200 in spans else " (short history)"
+            why.append(f"Above {label}-day average{plural}{short}")
         elif sat:
             why.append(f"Trend: {sat} of {len(checks)} checks pass")
         # momentum

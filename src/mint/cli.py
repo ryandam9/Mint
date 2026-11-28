@@ -153,9 +153,8 @@ def run(
     import logging
     from pathlib import Path
 
-    from mint import notify, pipeline
+    from mint import notify, pipeline, runs
     from mint.inputs import GithubFiles
-    from mint import runs
     from mint.store import LocalStore, S3Store
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")

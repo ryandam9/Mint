@@ -256,9 +256,7 @@ def write_backfill_snapshot(
     return prefix
 
 
-def prune_snapshots(
-    store: Store, pointer: Pointer, keep_dates: int = KEEP_SNAPSHOT_DATES
-) -> int:
+def prune_snapshots(store: Store, pointer: Pointer, keep_dates: int = KEEP_SNAPSHOT_DATES) -> int:
     """Delete snapshots older than the ``keep_dates`` newest snapshot dates; returns the
     number of objects deleted.
 

@@ -105,3 +105,24 @@ def test_features_ignores_rows_after_as_of():
     f = compute_features(h, AS_OF, {})
     assert f.loc["AAA", "days_history"] == 25
     assert f.loc["AAA", "close"] == 100.0
+
+
+def test_indicators_unavailable_below_their_spans():
+    """A new listing has no ATR/EMA/RSI yet (NaN = unavailable), not a 1-3 bar estimate."""
+    closes = list(np.linspace(100, 110, 13))
+    f = compute_features(make_hist("NEW", closes), AS_OF, {}).loc["NEW"]
+    for c in ("atr14", "atr_pct", "rsi14", "ema20", "ema50", "ema200"):
+        assert np.isnan(f[c]), c
+    at = {
+        14: ("atr14", "atr_pct"),
+        15: ("rsi14",),
+        20: ("ema20",),
+        50: ("ema50",),
+        200: ("ema200",),
+    }
+    for n, cols in at.items():
+        below = compute_features(make_hist("S", np.linspace(100, 110, n - 1)), AS_OF, {})
+        enough = compute_features(make_hist("S", np.linspace(100, 110, n)), AS_OF, {})
+        for c in cols:
+            assert np.isnan(below.loc["S", c]), (c, n - 1)
+            assert not np.isnan(enough.loc["S", c]), (c, n)
